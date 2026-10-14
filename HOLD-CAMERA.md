@@ -4,6 +4,8 @@
 
 Both paths call `toggle-hold-camera.sh`, which starts the holder in the background the first time and stops it the next time. It posts a notification either way, and writes the holder's output to `$TMPDIR/hold-camera.log`.
 
+Once it is running, a menu bar item shows whether the format is currently held, releases the camera on demand, and changes the two timings mid-call without dropping it. See [The menu bar item](#the-menu-bar-item).
+
 ## What `hold-camera.sh` does
 
 It is the front door to the camera hold: one foreground script that owns the whole arrangement for as long as it runs, so that stopping it puts the camera back exactly as it was.
@@ -16,7 +18,7 @@ In order, it:
 4. Waits two seconds for the format to take, then runs `set-camera-defaults.sh` to apply the pan/tilt/zoom preset over USB via `uvcc` itself.
 5. Blocks on the holder. The script running _is_ the camera being held; there is no daemon and no state beyond the process.
 
-Three environment variables tune it, all read at startup: `CAMHOLD_SIZE` (default `1024x576`), `CAMHOLD_SETTLE` (`0.05`), and `CAMHOLD_RETRY` (`0.2`).
+Three environment variables tune it, all read at startup: `CAMHOLD_SIZE` (default `1024x576`), `CAMHOLD_SETTLE` (`0.02`), and `CAMHOLD_RETRY` (`0.2`).
 
 The division of labor is worth keeping straight, because the two halves fail differently. `camhold` is Swift and talks to **AVFoundation**: it controls the _stream format_, which is macOS-wide shared state. `set-camera-defaults.sh` shells out to **uvcc** and talks **USB UVC**: it controls _camera registers_ — pan, tilt, zoom. The preset alone does nothing visible, because the camera ignores its own crop at high formats; the hold alone changes nothing, because no preset has been applied. Both are required, in that order.
 
@@ -83,6 +85,23 @@ Use the Shortcuts app. It can run a shell script and bind it to a global key com
 
 The shortcut is global, so it works while Teams is in the foreground. Press it when a call starts and again when it ends.
 
+## The menu bar item
+
+`camhold` runs as an accessory application: no Dock icon, no app switcher entry, one item in the menu bar. It appears a second or two after launch and goes away when the holder stops.
+
+The icon is the state at a glance. **●** means the camera is being held at the chosen format. **○** means another client has taken the format and `camhold` is in the middle of taking it back — in normal operation this lasts about four tenths of a second, so an ○ that persists means the holder is being overruled (see the last of the maintenance notes).
+
+Opening it shows which format is held and how long the last glitch actually lasted, above two items:
+
+| Item                        | What it does                                                                                                                     |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| **Re-apply camera preset**  | Runs `set-camera-defaults.sh` again. Useful when the hold survived but the preset did not; see the endpoint-security note below. |
+| **Quit and release camera** | Exits the holder, which releases the camera and ends `hold-camera.sh` through its `EXIT` trap.                                   |
+
+There is deliberately nothing here for adjusting the timings. An earlier version had steppers for them; measurement showed they move about an eighth of the glitch, so they were removed in favor of one measured default. [Tuning the glitch](#tuning-the-glitch) has the figures.
+
+Quitting from the menu leaves `toggle-hold-camera.sh`'s pid file behind, pointing at a process that is gone. That is harmless and self-correcting: the toggle checks the pid with `kill -0` and starts a fresh holder on the next press.
+
 ## Checking state
 
 The holder is running when this prints a process:
@@ -113,16 +132,33 @@ CAMHOLD_SIZE=640x360 ~/Workspace/uvcc/toggle-hold-camera.sh
 
 ## Tuning the glitch
 
-When Teams takes the shared format up to 1280x720, the crop stops applying and the picture pans out to the full wide view until the holder takes the format back. That round trip is visible to everyone in the call, so the holder reacts as soon as the change is confirmed rather than waiting out a fixed delay.
+When Teams takes the shared format up to 1280x720 or 1920x1080, the crop stops applying and the picture pans out to the full wide view until the holder takes the format back. That round trip is visible to everyone in the call.
 
-Two settings control it, and both are seconds:
+**It lasts about 400 ms, and roughly seven eighths of that is not ours to change.** The log breaks each glitch into the three parts it is actually made of:
 
-| Variable         | Default | What it does                                                                                                                                                                             |
-| ---------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CAMHOLD_SETTLE` | `0.05`  | How long an off-size stream is tolerated before the format is taken back. This is the visible length of the glitch. Two frames at 30 fps, enough not to chase a single anomalous buffer. |
-| `CAMHOLD_RETRY`  | `0.2`   | Spacing before a second attempt, doubling up to two seconds for as long as the format keeps coming back wrong.                                                                           |
+```text
+camhold: stream format changed to 1920x1080
+camhold: re-asserted 1024x576 (write 196 ms)
+camhold: stream format changed to 1024x576
+camhold: back to 1024x576 after 398 ms (wait 54 + write 196 + camera 148)
+```
 
-Lowering `CAMHOLD_SETTLE` further shortens the glitch but risks reacting to a single stray frame during a legitimate format change. Raising it makes the holder calmer and the pan-out longer:
+| Part     | Typical    | Ours?                     | What it is                                                                    |
+| -------- | ---------- | ------------------------- | ----------------------------------------------------------------------------- |
+| `wait`   | 26-58 ms   | yes, via `CAMHOLD_SETTLE` | Confirming the drift is real before correcting.                               |
+| `write`  | 192-202 ms | no                        | Inside `device.activeFormat = format`. Fixed cost of the call on this camera. |
+| `camera` | 146-150 ms | no                        | From that write returning to the first correctly sized frame.                 |
+
+Those figures are from thirteen measured glitches against a real 1080p takeover on 2026-10-14. `write` and `camera` were within 10 ms of each other every time, and an uncontended write at startup cost 192 ms against 196 ms under contention — so the ~195 ms is intrinsic to the call, not a fight with the other client over the configuration lock.
+
+The practical consequence: **`CAMHOLD_SETTLE` controls about an eighth of the glitch, and `CAMHOLD_RETRY` normally controls none of it.** The defaults below are already at the useful floor, and the `0.05` to `0.02` change that produced the current default bought about 30 ms of a 400 ms glitch. An earlier version of the menu bar item offered steppers for both; they were removed once this was measured, because they invited turning knobs that are not connected to the outcome.
+
+| Variable         | Default | What it does                                                                                                                                                     |
+| ---------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CAMHOLD_SETTLE` | `0.02`  | How long an off-size stream is tolerated before the format is taken back. About one frame at 30 fps. Lower starts chasing single anomalous buffers for a few ms. |
+| `CAMHOLD_RETRY`  | `0.2`   | Spacing before a **second** attempt, doubling up to two seconds. In normal operation the first correction sticks and this never applies.                         |
+
+Raising `CAMHOLD_SETTLE` makes the holder calmer and the pan-out longer, which is the one adjustment still worth making by hand:
 
 ```bash
 CAMHOLD_SETTLE=0.1 ~/Workspace/uvcc/toggle-hold-camera.sh
@@ -130,13 +166,7 @@ CAMHOLD_SETTLE=0.1 ~/Workspace/uvcc/toggle-hold-camera.sh
 
 The backoff matters when another client refuses to give up the format. Without it the two would fight frame by frame and the picture would strobe; with it the attempts space out and the picture settles on the wrong size instead, which is worth knowing if it ever looks like the holder has stopped working. `camhold: re-asserted 1024x576` in the log each time, with no `back to 1024x576` line following, is that case.
 
-The log reports how long each glitch actually lasted:
-
-```text
-camhold: stream format changed to 1280x720
-camhold: re-asserted 1024x576
-camhold: back to 1024x576 after 94 ms
-```
+Shortening the glitch meaningfully from here means not paying the ~345 ms at all — keeping the format from being taken rather than racing to take it back. That is a different design and has not been attempted.
 
 ## Maintenance notes
 
@@ -163,13 +193,16 @@ One second of _tolerated_ drift before writing the format back. The glitch was n
 
 The first correction now fires after about two frames instead of thirty. The backoff applies only when the first correction did not stick, which is exactly the case it was protecting against — and because it doubles, a client that keeps fighting is answered less and less often rather than more. Strobe protection is stronger than it was under the flat 1 s, not weaker.
 
-Expect roughly 50 ms plus the camera's own format-switch time. `camhold` logs the measured duration (`back to 1024x576 after 94 ms`) so this is checkable rather than a matter of impression.
+Expect roughly 50 ms plus the camera's own format-switch time. `camhold` logs the measured duration so this is checkable rather than a matter of impression.
+
+**That estimate turned out to be the small half of the story.** Measuring the parts separately on 2026-10-14 put a real glitch at about 400 ms, not the ~100 ms this note originally implied: the tolerated drift is indeed down to ~50 ms, but the `activeFormat` write costs ~195 ms on its own and the camera takes a further ~150 ms to deliver a correctly sized frame. Splitting the two timings was still the right change — it is what took the tolerated drift from 1000 ms to 50 ms — but it reached the floor of what timing can do, and the remaining 345 ms needs a different approach. [Tuning the glitch](#tuning-the-glitch) has the figures and the method.
 
 ### Things that will bite the next person
 
 - **The binary is gitignored, and the rebuild guard compares timestamps rather than content.** `hold-camera.sh` rebuilds when `camhold.swift` is newer than `camhold`, which catches the ordinary edit-then-run case but not an inverted one. If the binary's mtime ends up newer than a source it predates, the guard stays quiet and the stale build runs. That happened after the 2026-10-02 `--settle`/`--retry` change: `camhold` was 97 seconds newer than `camhold.swift` while still carrying the pre-change usage string, so `hold-camera.sh` passed two flags the binary did not know and every launch died on `usage: camhold [--name C925e] [--size 1024x576] [--verbose]`. How the two mtimes came to be inverted was not established — a `git checkout`, a restored file, or a build from a stale editor buffer will each do it. The tell is that the usage line the binary prints is missing a flag the source defines; compare `strings camhold | grep usage` against `camhold.swift` when the hold fails at startup, and rebuild with `swiftc -O -o camhold camhold.swift`. A content hash in place of the `-nt` test would close this, at the cost of a tracked-script change. If you ever bypass the script and run `./camhold` directly, rebuild by hand.
 - **Endpoint security can block `node_modules/usb`, and the error never names it.** This machine runs ThreatLocker and CrowdStrike Falcon as endpoint-security extensions. ThreatLocker allowlists by content hash, so `npm install` — which replaces `usb`'s prebuilt `node.napi.node` with a new hash — can leave the preset half of the arrangement dead until the new file is approved. It surfaces as a `dlopen` failure from `set-camera-defaults.sh`, reading `mmap(size=0x8BA00) failed with errno=1`. That `errno=1` is `EPERM`: the kernel refused to map an intact, correctly signed file, which is why the message looks like corruption and is not. Two checks separate a block from a genuinely broken module: another native module in the same tree still loads (`node -e 'require("node_modules/@unrs/resolver-binding-darwin-arm64/resolver.darwin-arm64.node")'`), and re-signing or relocating the `usb` file changes nothing. Ad-hoc re-signing and thinning the universal binary to its arm64 slice both look like fixes in a scratch directory and are not — approval is the fix, after which the original file loads untouched. Note the camera hold itself survives this: `camhold` is Swift and talks to AVFoundation, so the format is still held and only the pan/tilt/zoom preset goes missing. A freshly built `camhold` can be killed on its first runs for the same reason, with exit 137 and no output, until the approval propagates.
-- **Rebuilding `camhold` resets its macOS camera permission.** TCC grants access to a specific binary hash, so a fresh build is a new subject and the first run prompts again, or is killed outright if the prompt is suppressed. Expect to re-allow after a rebuild; this is also why a permission failure right after an edit is not evidence that the edit broke something.
+- **Rebuilding `camhold` resets its macOS camera permission.** TCC grants access to a specific binary hash, so a fresh build is a new subject and the first run prompts again, or is killed outright if the prompt is suppressed. Expect to re-allow after a rebuild; this is also why a permission failure right after an edit is not evidence that the edit broke something. The same hash change is what ThreatLocker sees, so a rebuilt `camhold` can also die with exit 137 and no output until the new binary is approved — including the build that first added the menu bar item.
 - **The 2 s wait before applying the preset is load-bearing.** `set-camera-defaults.sh` must run after the low format is in effect, because pan has no room to move until the crop exists. The same reasoning puts zoom before pan inside that script, with its own 0.5 s gap.
 - **`camhold` reacting but never succeeding looks like it has stopped working.** Repeated `re-asserted` lines with no `back to …` line following means another client is winning the format war and the backoff has stretched toward its ceiling. The holder is working; it is being overruled.
-- **No automated test covers any of this.** `npm test` is lint only and does not touch Swift. Verification is a real call with a real camera, watching the log.
+- **The saved timings are a third input that nothing warns about.** `~/.camholdrc` is written by the menu and read at startup, so a holder launched with neither variable set may come up at timings chosen weeks ago rather than at `0.05` / `0.2`. The menu's second line always shows what is actually in effect, and deleting the file restores the defaults. This is also why `hold-camera.sh` forwards a timing flag only when the variable is set: defaulting in the shell would make every launch pass a flag, and a flag beats the file, which would leave the menu able to save a value that never came back.
+- **No automated test covers any of this.** `npm test` is lint only and does not touch Swift. Verification is a real call with a real camera, watching the log. The menu bar item is no different: there is no way to assert on a status item from a lint run.

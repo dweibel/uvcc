@@ -13,15 +13,17 @@
 #
 # When another client takes the format, the picture pans out until camhold
 # takes it back. CAMHOLD_SETTLE is how long an off-size stream is tolerated
-# before that happens, and so is the visible length of the glitch;
-# CAMHOLD_RETRY spaces out further attempts if the client keeps insisting.
+# before that happens; CAMHOLD_RETRY spaces out further attempts if the client
+# keeps insisting. The defaults are measured rather than guessed, and only the
+# first is a meaningful share of the glitch — see "Tuning the glitch" in
+# HOLD-CAMERA.md before changing either.
 
 set -o errexit
 set -o nounset
 set -o pipefail
 
 declare -r SIZE="${CAMHOLD_SIZE:-1024x576}"
-declare -r SETTLE="${CAMHOLD_SETTLE:-0.05}"
+declare -r SETTLE="${CAMHOLD_SETTLE:-0.02}"
 declare -r RETRY="${CAMHOLD_RETRY:-0.2}"
 
 declare -r SCRIPT_BASE="${BASH_SOURCE%/*}"
@@ -58,5 +60,5 @@ trap cleanup EXIT INT TERM
 sleep 2
 "${SCRIPT_BASE_ABSOLUTE}/set-camera-defaults.sh"
 
-echo "Holding the camera at ${SIZE}; press Ctrl-C to release it." >&2
+echo "Holding the camera at ${SIZE}; press Ctrl-C or use the menu bar item to release it." >&2
 wait "$HOLD_PID"
