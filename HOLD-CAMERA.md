@@ -89,26 +89,44 @@ The shortcut is global, so it works while Teams is in the foreground. Press it w
 
 `camhold` runs as an accessory application: no Dock icon, no app switcher entry, one item in the menu bar. It appears a second or two after launch and goes away when the holder stops.
 
-The icon is the state at a glance. **●** means the camera is being held at the chosen format. **○** means another client has taken the format and `camhold` is in the middle of taking it back — in normal operation this lasts about four tenths of a second, so an ○ that persists means the holder is being overruled (see the last of the maintenance notes).
+The icon is the state at a glance:
 
-Opening it shows which format is held and how long the last glitch actually lasted, above two items:
+| Icon | State    | Meaning                                                                                                                                                                                             |
+| ---- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ●    | Holding  | The camera is held at the chosen format and the crop applies.                                                                                                                                       |
+| ○    | Drifted  | Another client has taken the format and `camhold` is taking it back. About four tenths of a second; an ○ that persists means the holder is being overruled (see the last of the maintenance notes). |
+| ◐    | Starting | The hold is being switched on: taking the format, then applying the preset. Around three seconds.                                                                                                   |
+| ◌    | Off      | The hold is switched off and the camera is released.                                                                                                                                                |
 
-| Item                        | What it does                                                                                                                     |
-| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| **Re-apply camera preset**  | Runs `set-camera-defaults.sh` again. Useful when the hold survived but the preset did not; see the endpoint-security note below. |
-| **Quit and release camera** | Exits the holder, which releases the camera and ends `hold-camera.sh` through its `EXIT` trap.                                   |
+Opening it shows the state in words, with the duration of the last glitch while holding, above these items:
+
+| Item                                 | What it does                                                                                                                                                                                                      |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Turn hold off** / **Turn hold on** | Switches the hold without quitting. See below.                                                                                                                                                                    |
+| **Re-apply camera preset**           | Runs `set-camera-defaults.sh` again. Useful when the hold survived but the preset did not; see the endpoint-security note below. Disabled while the hold is off, since the preset has no effect at a high format. |
+| **Quit and release camera**          | Exits the holder, which releases the camera and ends `hold-camera.sh` through its `EXIT` trap.                                                                                                                    |
 
 There is deliberately nothing here for adjusting the timings. An earlier version had steppers for them; measurement showed they move about an eighth of the glitch, so they were removed in favor of one measured default. [Tuning the glitch](#tuning-the-glitch) has the figures.
 
-Quitting from the menu leaves `toggle-hold-camera.sh`'s pid file behind, pointing at a process that is gone. That is harmless and self-correcting: the toggle checks the pid with `kill -0` and starts a fresh holder on the next press.
+### Turning the hold off and on
+
+**Off genuinely releases the camera.** The capture session stops, so the camera light goes out and other clients have the device to themselves — `camhold` is not holding a format, not watching frames, and not correcting anything. The application stays in the menu bar, which is the difference between this and Quit.
+
+**On repeats the whole launch sequence**, because that is the only thing that reliably leaves the camera in the right state: start the session, half a second to settle, take the format, two seconds for it to take, then `set-camera-defaults.sh`. It takes about three seconds, during which the icon shows ◐. The preset is re-applied every time rather than conditionally — the pan/tilt/zoom registers do survive a high-format episode on their own, but nothing stops another application from writing its own values while the hold is off, and re-applying is cheap next to being wide on a call.
+
+Switching off during those three seconds cancels the start rather than racing it: the sequence in flight notices it has been superseded and abandons itself instead of re-taking the format after the release.
+
+**`pgrep` no longer answers "is the camera held".** With the hold off, `camhold` and `hold-camera.sh` are both still running — the application is resident by design. So `pgrep -fl camhold` now means "is the holder app running", and the menu bar icon is the only thing that says whether the camera is actually held. `toggle-hold-camera.sh` is unchanged and still starts and stops the whole application; it does not know about the hold switch.
 
 ## Checking state
 
-The holder is running when this prints a process:
+The holder application is running when this prints a process:
 
 ```bash
 pgrep -fl camhold
 ```
+
+That says the application is running, not that the camera is held — the hold can be switched off from the menu while the process stays resident. The menu bar icon is the authority on whether the camera is currently held.
 
 The log of the current or last run:
 
