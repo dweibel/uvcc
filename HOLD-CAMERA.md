@@ -18,7 +18,7 @@ In order, it:
 4. Waits two seconds for the format to take, then runs `set-camera-defaults.sh` to apply the pan/tilt/zoom preset over USB via `uvcc` itself.
 5. Blocks on the holder. The script running _is_ the camera being held; there is no daemon and no state beyond the process.
 
-Three environment variables tune it, all read at startup: `CAMHOLD_SIZE` (default `1024x576`), `CAMHOLD_SETTLE` (`0.02`), and `CAMHOLD_RETRY` (`0.2`).
+Three environment variables tune it, all read at startup: `CAMHOLD_SIZE` (default `1024x576`), `CAMHOLD_SETTLE` (`0.02`), and `CAMHOLD_RETRY` (`0.2`). A fourth, `CAMHOLD_START_OFF`, starts the menu bar item without touching the camera — see [Starting it at login](#starting-it-at-login).
 
 The division of labor is worth keeping straight, because the two halves fail differently. `camhold` is Swift and talks to **AVFoundation**: it controls the _stream format_, which is macOS-wide shared state. `set-camera-defaults.sh` shells out to **uvcc** and talks **USB UVC**: it controls _camera registers_ — pan, tilt, zoom. The preset alone does nothing visible, because the camera ignores its own crop at high formats; the hold alone changes nothing, because no preset has been applied. Both are required, in that order.
 
@@ -38,6 +38,26 @@ The division of labor is worth keeping straight, because the two halves fail dif
    ~/Workspace/uvcc/toggle-hold-camera.sh   # starts, notification "Holding the camera"
    ~/Workspace/uvcc/toggle-hold-camera.sh   # stops, notification "Camera released"
    ```
+
+## Starting it at login
+
+A LaunchAgent puts the menu bar item up at login with the hold **off**, so the camera is untouched until a call needs it. This is the arrangement to prefer over the Desktop icon and the keyboard shortcut below, which remain useful for starting it by hand.
+
+`~/Library/LaunchAgents/com.dweibel.hold-camera.plist` runs `hold-camera.sh` with `CAMHOLD_START_OFF=1`, which passes `--start-off` to `camhold` and skips the preset — there is nothing to apply until the hold is on. Load it with:
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.dweibel.hold-camera.plist
+```
+
+and remove it with `launchctl bootout gui/$(id -u)/com.dweibel.hold-camera`. Its log is `~/Library/Logs/hold-camera.log`.
+
+Three details in the plist are deliberate:
+
+- **`KeepAlive` only on unsuccessful exit.** Quit from the menu bar exits 0, which launchd treats as deliberate and does not restart; a crash is restarted. Without this, Quit would be undone a second later.
+- **`ThrottleInterval` of 60 seconds.** A camera that is absent at login makes `camhold` exit immediately, and this keeps that from becoming a respawn loop.
+- **An explicit `PATH`.** launchd does not read `~/.zshrc`, so the agent's environment is minimal. `swiftc`, `realpath` and `osascript` are all in `/usr/bin` or `/bin`, and `set-camera-defaults.sh` sources nvm itself when `node` is missing, so nothing else has to be propagated.
+
+**`~/.zshrc` is the wrong place for this, despite being the obvious one.** zsh reads it for every _interactive_ shell, so a line there would start a holder per terminal tab — several processes contending for one camera — and would never run at all on a login without a terminal.
 
 ## Desktop icon
 

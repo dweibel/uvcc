@@ -26,6 +26,16 @@ declare -r SIZE="${CAMHOLD_SIZE:-1024x576}"
 declare -r SETTLE="${CAMHOLD_SETTLE:-0.02}"
 declare -r RETRY="${CAMHOLD_RETRY:-0.2}"
 
+# CAMHOLD_START_OFF=1 puts the menu bar item up without touching the camera,
+# which is how the login agent starts it: resident from login, holding only
+# once it is switched on. The preset is skipped to match, since it does
+# nothing at whatever format the camera happens to be at.
+declare -a START_FLAGS=()
+if [[ -n "${CAMHOLD_START_OFF:-}" ]]; then
+	START_FLAGS+=(--start-off)
+fi
+declare -r -a START_FLAGS
+
 declare -r SCRIPT_BASE="${BASH_SOURCE%/*}"
 declare SCRIPT_BASE_ABSOLUTE
 SCRIPT_BASE_ABSOLUTE="$(realpath "$SCRIPT_BASE")"
@@ -47,7 +57,7 @@ if [[ ! -x "$CAMHOLD" || "$CAMHOLD_SOURCE" -nt "$CAMHOLD" ]]; then
 	swiftc -O -o "$CAMHOLD" "$CAMHOLD_SOURCE"
 fi
 
-"$CAMHOLD" --size "$SIZE" --settle "$SETTLE" --retry "$RETRY" &
+"$CAMHOLD" --size "$SIZE" --settle "$SETTLE" --retry "$RETRY" ${START_FLAGS[@]+"${START_FLAGS[@]}"} &
 declare -r HOLD_PID=$!
 
 cleanup() {
@@ -56,9 +66,13 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# Give the holder a moment to take the format, then apply the preset.
-sleep 2
-"${SCRIPT_BASE_ABSOLUTE}/set-camera-defaults.sh"
+if [[ ${#START_FLAGS[@]} -eq 0 ]]; then
+	# Give the holder a moment to take the format, then apply the preset.
+	sleep 2
+	"${SCRIPT_BASE_ABSOLUTE}/set-camera-defaults.sh"
 
-echo "Holding the camera at ${SIZE}; press Ctrl-C or use the menu bar item to release it." >&2
+	echo "Holding the camera at ${SIZE}; press Ctrl-C or use the menu bar item to release it." >&2
+else
+	echo "Camera hold is off; switch it on from the menu bar item." >&2
+fi
 wait "$HOLD_PID"

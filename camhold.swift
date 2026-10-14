@@ -20,7 +20,7 @@
 // clients have it to themselves; the application stays in the menu bar.
 //
 // Usage: camhold [--name C925e] [--size 1024x576] [--settle 0.02]
-//                [--retry 0.2] [--verbose]
+//                [--retry 0.2] [--start-off] [--verbose]
 // Stop with Ctrl-C, or Quit from the menu bar item.
 
 import AppKit
@@ -45,6 +45,9 @@ var settle = 0.02
 var retry = 0.2
 let maxRetry = 2.0
 var verbose = false
+// Put the menu bar item up without touching the camera, for the login agent:
+// the hold is then switched on from the menu when a call needs it.
+var startOff = false
 
 func log(_ s: String) {
 	FileHandle.standardError.write("camhold: \(s)\n".data(using: .utf8)!)
@@ -67,9 +70,10 @@ while let arg = iter.next() {
 		if parts.count == 2 { width = parts[0]; height = parts[1] }
 	case "--settle": settle = parseInterval(iter.next(), "--settle")
 	case "--retry": retry = parseInterval(iter.next(), "--retry")
+	case "--start-off": startOff = true
 	case "--verbose": verbose = true
 	default:
-		FileHandle.standardError.write("usage: camhold [--name C925e] [--size 1024x576] [--settle 0.02] [--retry 0.2] [--verbose]\n".data(using: .utf8)!)
+		FileHandle.standardError.write("usage: camhold [--name C925e] [--size 1024x576] [--settle 0.02] [--retry 0.2] [--start-off] [--verbose]\n".data(using: .utf8)!)
 		exit(1)
 	}
 }
@@ -506,8 +510,12 @@ output.setSampleBufferDelegate(watcher, queue: DispatchQueue(label: "camhold"))
 session.addOutput(output)
 
 let hold = Hold(device: device, format: format, session: session, watcher: watcher, sizeLabel: "\(width)x\(height)")
-hold.startInitial()
-log("holding \(device.localizedName) at \(width)x\(height); Ctrl-C or the menu bar item to stop")
+if startOff {
+	log("\(device.localizedName) found; hold is off, switch it on from the menu bar item")
+} else {
+	hold.startInitial()
+	log("holding \(device.localizedName) at \(width)x\(height); Ctrl-C or the menu bar item to stop")
+}
 
 signal(SIGINT) { _ in
 	log("stopping")
