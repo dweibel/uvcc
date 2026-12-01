@@ -8,8 +8,8 @@
 // produces no executable hash for endpoint security to block. The preset is
 // the sibling set-camera-defaults.sh. Control it from the menu bar item or
 // with camhold-ctl.sh; it records its state in ~/Library/Caches/camhold/state.
-// The design and its measurements are in camhold-python-design.md, and
-// HOLD-CAMERA.md is the operating reference.
+// HOLD-CAMERA.md is the operating reference, and its section "How camhold.jxa
+// is put together" maps this file.
 //
 // Usage: osascript -l JavaScript camhold.jxa [--name C925e] [--size 1024x576]
 //            [--settle 0.02] [--retry 0.2] [--start-off] [--verbose]

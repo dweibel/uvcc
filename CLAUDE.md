@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **The camera hold is the primary goal of this checkout.** Upstream `uvcc` is a general-purpose UVC control CLI; this fork exists to keep a Logitech C925e's 2x pan/zoom preset actually visible in Teams, and the CLI is the means rather than the end. Treat the hold as the thing being maintained and `src/` as a dependency of it.
 
-That work lives in untracked-upstream files at the repo root — `camhold.jxa`, `camhold-test.jxa`, `camhold-ctl.sh`, `camhold.swift`, `hold-camera.sh`, `toggle-hold-camera.sh`, `restart-hold-camera.sh`, `set-camera-defaults.sh`, `set-camera-defaults.jxa`, and `HOLD-CAMERA.md`, which is the reference for all of it and carries the maintenance notes. `camhold-python-design.md` records the design and the measurements behind `camhold.jxa`. `./hold-camera.sh` is the entry point, and the login agent runs it.
+That work lives in untracked-upstream files at the repo root — `camhold.jxa`, `camhold-test.jxa`, `camhold-ctl.sh`, `camhold.swift`, `hold-camera.sh`, `set-camera-defaults.sh`, `set-camera-defaults.jxa`, and `HOLD-CAMERA.md`, which is the reference for all of it and carries the maintenance notes, including a map of `camhold.jxa`. `./hold-camera.sh` is the entry point, and the login agent runs it; `camhold-ctl.sh` switches the running holder.
 
 Two consequences for changes here:
 

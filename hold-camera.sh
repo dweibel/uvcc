@@ -96,8 +96,8 @@ if [[ "$IMPL" == script && ${#START_FLAGS[@]} -eq 0 ]]; then
 fi
 declare -r READY_LOG
 
-# $! has to be the holder itself: the trap below signals it, and
-# restart-hold-camera.sh and camhold-ctl.sh look for it by its command line.
+# $! has to be the holder itself: the trap below signals it, and camhold-ctl.sh
+# and camhold.jxa's one-holder check look for it by its command line.
 if [[ -n "$READY_LOG" ]]; then
 	"${HOLDER[@]}" --size "$SIZE" --settle "$SETTLE" --retry "$RETRY" 2> >(tee -a "$READY_LOG" >&2) &
 else
