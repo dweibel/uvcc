@@ -4,7 +4,7 @@
 
 Both paths call `toggle-hold-camera.sh`, which starts the holder in the background the first time and stops it the next time. It posts a notification either way, and writes the holder's output to `$TMPDIR/hold-camera.log`.
 
-Once it is running, a menu bar item shows whether the format is currently held, releases the camera on demand, and changes the two timings mid-call without dropping it. See [The menu bar item](#the-menu-bar-item).
+Once it is running, a menu bar item shows whether the format is currently held and switches the hold off and on, and `camhold-ctl.sh` does the same from the command line. See [The menu bar item](#the-menu-bar-item) and [Control from the command line](#control-from-the-command-line).
 
 ## What `hold-camera.sh` does
 
@@ -12,27 +12,56 @@ It is the front door to the camera hold: one foreground script that owns the who
 
 In order, it:
 
-1. Builds `camhold` from `camhold.swift` if the binary is missing or older than the source, using `swiftc -O`. The binary is gitignored, so a fresh clone compiles on first run.
-2. Starts `camhold` in the background, passing the format and the two timing flags described under [Tuning the glitch](#tuning-the-glitch). That process opens the camera and keeps it open, which is what pins the shared stream format low enough for the crop to apply.
+1. Chooses the holder from `CAMHOLD_IMPL`; see [Which holder runs](#which-holder-runs). Only `CAMHOLD_IMPL=binary` builds anything: it compiles `camhold` from `camhold.swift` with `swiftc -O` if the binary is missing or older than the source. The binary is gitignored, so a fresh clone compiles on its first run in that mode.
+2. Starts the holder in the background, passing the format and the two timing flags described under [Tuning the glitch](#tuning-the-glitch). That process opens the camera and keeps it open, which is what pins the shared stream format low enough for the crop to apply.
 3. Installs an `EXIT INT TERM` trap that kills the holder, so Ctrl-C or a `kill` releases the camera rather than orphaning a process that holds it open indefinitely.
-4. Waits two seconds for the format to take, then runs `set-camera-defaults.sh` to apply the pan/tilt/zoom preset over USB via `uvcc` itself.
-5. Blocks on the holder. The script running _is_ the camera being held; there is no daemon and no state beyond the process.
+4. Waits two seconds for the format to take, then runs `set-camera-defaults.sh` to apply the pan/tilt/zoom preset over USB. Under `CAMHOLD_IMPL=script` it first waits, for up to 120 seconds, for the holder's `holding … at` line, because the Swift source is compiled in memory at every launch. If the holder has already exited by then, it applies no preset and exits with the holder's status: that is a second holder refused with exit 6, or a blocked binary killed with 137.
+5. Blocks on the holder. The script running _is_ the camera being held; there is no daemon, and no state beyond the process and the state file `camhold.jxa` keeps for `camhold-ctl.sh`. When `camhold.jxa` ends on `SIGTERM`, osascript's status is 143, and the script turns that into 0, as the Swift holder's own handler does, so that a hand-run `pkill` does not read as a crash to the login agent.
 
-Three environment variables tune it, all read at startup: `CAMHOLD_SIZE` (default `1024x576`), `CAMHOLD_SETTLE` (`0.02`), and `CAMHOLD_RETRY` (`0.2`). A fourth, `CAMHOLD_START_OFF`, starts the menu bar item without touching the camera — see [Starting it at login](#starting-it-at-login).
+Three environment variables tune it, all read at startup: `CAMHOLD_SIZE` (default `1024x576`), `CAMHOLD_SETTLE` (`0.02`), and `CAMHOLD_RETRY` (`0.2`). A fourth, `CAMHOLD_START_OFF`, starts the menu bar item without touching the camera — see [Starting it at login](#starting-it-at-login). A fifth, `CAMHOLD_IMPL`, chooses the holder.
 
-The division of labor is worth keeping straight, because the two halves fail differently. `camhold` is Swift and talks to **AVFoundation**: it controls the _stream format_, which is macOS-wide shared state. `set-camera-defaults.sh` shells out to **uvcc** and talks **USB UVC**: it controls _camera registers_ — pan, tilt, zoom. The preset alone does nothing visible, because the camera ignores its own crop at high formats; the hold alone changes nothing, because no preset has been applied. Both are required, in that order.
+The division of labor is worth keeping straight, because the two halves fail differently. The holder talks to **AVFoundation**: it controls the _stream format_, which is macOS-wide shared state. `set-camera-defaults.sh` talks **USB UVC**: it controls _camera registers_ — pan, tilt, zoom. The preset alone does nothing visible, because the camera ignores its own crop at high formats; the hold alone changes nothing, because no preset has been applied. Both are required, in that order.
+
+`set-camera-defaults.sh` holds the preset values and has two ways to send them, chosen by `CAMPRESET_IMPL`:
+
+| Value               | What runs                                                                                                                                           | What it needs                                          |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| `jxa` (the default) | `/usr/bin/osascript` running `set-camera-defaults.jxa`, which sends the UVC requests through Apple's IOUSBHost framework and reads the values back. | Nothing compiled, and nothing from `node_modules`.     |
+| `uvcc`              | `uvcc set absolute_zoom` and `uvcc set absolute_pan_tilt`, as before 2026-12-01.                                                                    | Node, a build in `dist/`, and the `usb` native module. |
+
+The default changed on 2026-12-01 because the `usb` module was blocked by endpoint security that day without having changed; see [Things that will bite the next person](#things-that-will-bite-the-next-person). Both print the same closing line, `Applied pan/tilt … and zoom ….`. The `jxa` one prints it only after the camera has reported the same values back, and exits 5 if it reports others. To see what the camera holds without changing it:
+
+```bash
+/usr/bin/osascript -l JavaScript ~/Workspace/uvcc/set-camera-defaults.jxa read 1133 2139
+```
+
+The two numbers are the vendor and product ids from the top of `set-camera-defaults.sh`. To go back to `uvcc` for one run, prefix the command with `CAMPRESET_IMPL=uvcc`; for the login agent, add the variable to the plist's `EnvironmentVariables`.
+
+## Which holder runs
+
+`hold-camera.sh` chooses the holder with `CAMHOLD_IMPL`:
+
+| Value               | What runs                                                                       | What it needs, and its state on 2026-12-01                                                                                                                         |
+| ------------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `jxa` (the default) | `/usr/bin/osascript -l JavaScript camhold.jxa`                                  | Nothing compiled. The only holder with [command-line control](#control-from-the-command-line), the `failed` state, recovery after sleep, and the one-holder check. |
+| `binary`            | `./camhold`, compiled from `camhold.swift` by `swiftc -O` when missing or stale | Command Line Tools to build, and a ThreatLocker approval for each build. The binary of 2026-10-14 is killed with exit 137 today.                                   |
+| `script`            | `/usr/bin/swift camhold.swift`, compiled in memory at every launch              | Command Line Tools. About 5 seconds to the preset and about 420 MB resident on 2026-12-01, against about 150 MB for `jxa`.                                         |
+
+The default became `jxa` on 2026-12-01, when ThreatLocker, which allowlists executables by content hash, was blocking both compiled pieces of the hold: the `camhold` binary and the `usb` native module. Each had run before and neither had changed. `camhold.jxa` runs under `/usr/bin/osascript`, an Apple platform binary, so this repository adds no executable hash of its own and an edit to it produces none. The alternative was Swift's script mode, which depends on ThreatLocker's approval of the Command Line Tools tree surviving Apple's updates. Whether it does was not determined; the owner chose `jxa` on 2026-12-01 because it does not depend on that tree. `camhold-python-design.md` records the decision, under Step 0.
+
+`camhold.swift` stays as the fallback, and it does less than the default: it has no command-line control and no `failed` state, it does not recover after a sleep, and it does not check for another holder. To use it for one run, prefix the command with `CAMHOLD_IMPL=binary` or `CAMHOLD_IMPL=script`. For the login agent, add the variable to the plist's `EnvironmentVariables` and restart the agent. Under `binary`, expect exit 137 until the binary is approved again.
 
 ## One-time preparation
 
-1. Build the holder once so the first launch does not have to compile it:
+1. Nothing has to be built for the default holder. Run it once from a terminal to check that it reaches the camera:
 
    ```bash
    cd ~/Workspace/uvcc && ./hold-camera.sh
    ```
 
-   Wait for `Holding the camera at 1024x576`, then press Ctrl-C.
+   Wait for `Holding the camera at 1024x576`, then press Ctrl-C. The first run from a new launch context can raise macOS's camera prompt; allow it. Access comes from that automatic prompt or from a grant that already exists. Adding an application by hand in System Settings is not part of the setup.
 
-2. Check that the toggle works from a terminal:
+2. With the login agent not loaded, check that the toggle works from a terminal. While the agent's holder is running, the toggle's start is refused; see [Only one holder at a time](#only-one-holder-at-a-time).
 
    ```bash
    ~/Workspace/uvcc/toggle-hold-camera.sh   # starts, notification "Holding the camera"
@@ -43,7 +72,7 @@ The division of labor is worth keeping straight, because the two halves fail dif
 
 A LaunchAgent puts the menu bar item up at login with the hold **off**, so the camera is untouched until a call needs it. This is the arrangement to prefer over the Desktop icon and the keyboard shortcut below, which remain useful for starting it by hand.
 
-`~/Library/LaunchAgents/com.dweibel.hold-camera.plist` runs `hold-camera.sh` with `CAMHOLD_START_OFF=1`, which passes `--start-off` to `camhold` and skips the preset — there is nothing to apply until the hold is on. Load it with:
+`~/Library/LaunchAgents/com.dweibel.hold-camera.plist` runs `hold-camera.sh` with `CAMHOLD_START_OFF=1`, which passes `--start-off` to the holder and skips the preset — there is nothing to apply until the hold is on. The plist does not set `CAMHOLD_IMPL`, so the agent runs `camhold.jxa`. Load it with:
 
 ```bash
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.dweibel.hold-camera.plist
@@ -54,8 +83,18 @@ and remove it with `launchctl bootout gui/$(id -u)/com.dweibel.hold-camera`. Its
 Three details in the plist are deliberate:
 
 - **`KeepAlive` only on unsuccessful exit.** Quit from the menu bar exits 0, which launchd treats as deliberate and does not restart; a crash is restarted. Without this, Quit would be undone a second later.
-- **`ThrottleInterval` of 60 seconds.** A camera that is absent at login makes `camhold` exit immediately, and this keeps that from becoming a respawn loop.
-- **An explicit `PATH`.** launchd does not read `~/.zshrc`, so the agent's environment is minimal. `swiftc`, `realpath` and `osascript` are all in `/usr/bin` or `/bin`, and `set-camera-defaults.sh` sources nvm itself when `node` is missing, so nothing else has to be propagated.
+- **`ThrottleInterval` of 60 seconds.** A camera that is absent at login makes the holder exit immediately, and this keeps that from becoming a respawn loop.
+- **An explicit `PATH`.** launchd does not read `~/.zshrc`, so the agent's environment is minimal. `hold-camera.sh` calls `/usr/bin/osascript` and `/usr/bin/swift` by absolute path, `swiftc` and `realpath` are in `/usr/bin`, and `set-camera-defaults.sh` needs only `/usr/bin/osascript` by default and sources nvm itself under `CAMPRESET_IMPL=uvcc`, so nothing else has to be propagated.
+
+**Camera access is requested at launch,** before `--start-off` is consulted, so under the agent it is requested at login. No manual grant is part of the setup. On 2026-12-01 a trial agent running the same holder found access not determined, logged `camera access not determined; requesting it`, and was granted it with no manual step; when this agent was then loaded, it found access already granted and logged no request. Which subject System Settings lists has not been recorded. TCC grants access to the responsible process, which for this agent may be `/bin/bash`, `osascript`, or something else, so other scripts run the same way in the same context share the grant. If the log stops at `requesting it`, a permission prompt is waiting to be answered. A denial logs `camera access denied` and exits 3, and `KeepAlive` then relaunches the agent every 60 seconds for the rest of the session. That is deliberate and the same for every holder, but with no manual grant in the setup, a denial under the agent means the holder cannot be used from it at all.
+
+### Only one holder at a time
+
+`camhold.jxa` refuses to start beside another live `camhold.jxa`: it logs `another holder is running (pid N)` and exits 6, and `hold-camera.sh` then applies no preset. Every holder obeys every command from `camhold-ctl.sh` and rewrites the one state file, so two would fight. The consequences:
+
+- While the login agent's holder is running, `toggle-hold-camera.sh` cannot start a second one. It waits three seconds after starting, sees the holder gone, and posts `Camera hold did not start: camhold: another holder is running (pid N)` instead of reporting a hold. The toggle is for when the agent is not loaded.
+- The other way round, an agent that starts while a toggle-started holder is running exits 6, which launchd counts as unsuccessful, so it relaunches every 60 seconds until that holder quits, and then takes over.
+- The check reads `camhold.jxa`'s state file, so it does not see the Swift holder in either form. Never run `CAMHOLD_IMPL=binary` or `script` beside a running `camhold.jxa`.
 
 **`~/.zshrc` is the wrong place for this, despite being the obvious one.** zsh reads it for every _interactive_ shell, so a line there would start a holder per terminal tab — several processes contending for one camera — and would never run at all on a login without a terminal.
 
@@ -75,7 +114,7 @@ A `.command` file is a shell script that Finder opens in Terminal when double-cl
 
 2. Double-click **Hold Camera** on the Desktop. A Terminal window opens, the notification appears, and the window can be closed. Double-click again to release the camera.
 
-3. The first time, macOS asks whether Terminal may use the camera. Allow it. If the prompt never appears and the log says `camera access denied`, add Terminal under System Settings, Privacy & Security, Camera.
+3. The first time, macOS asks whether Terminal may use the camera. Allow it. If the prompt never appears and the log says `camera access denied`, this launch path is not usable; a manual grant is not part of the setup, so use the login agent and [`camhold-ctl.sh`](#control-from-the-command-line) instead.
 
 If you already have a Script Editor or Automator applet on the Desktop that runs `hold-camera.sh` directly, point it at `toggle-hold-camera.sh` instead. An applet that runs `hold-camera.sh` has no terminal to press Ctrl-C in, so the only way to release the camera is to kill the process; with the toggle, opening the applet a second time releases it.
 
@@ -107,18 +146,20 @@ The shortcut is global, so it works while Teams is in the foreground. Press it w
 
 ## The menu bar item
 
-`camhold` runs as an accessory application: no Dock icon, no app switcher entry, one item in the menu bar. It appears a second or two after launch and goes away when the holder stops.
+The holder runs as an accessory application: no Dock icon, no app switcher entry, one item in the menu bar. It appears a second or two after launch and goes away when the holder stops. `camhold.jxa` and `camhold.swift` both have it.
 
 The icon is the state at a glance:
 
-| Icon | State    | Meaning                                                                                                                                                                                             |
-| ---- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| ●    | Holding  | The camera is held at the chosen format and the crop applies.                                                                                                                                       |
-| ○    | Drifted  | Another client has taken the format and `camhold` is taking it back. About four tenths of a second; an ○ that persists means the holder is being overruled (see the last of the maintenance notes). |
-| ◐    | Starting | The hold is being switched on: taking the format, then applying the preset. Around three seconds.                                                                                                   |
-| ◌    | Off      | The hold is switched off and the camera is released.                                                                                                                                                |
+| Icon | State     | Meaning                                                                                                                                                                                              |
+| ---- | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ●    | Holding   | The camera is held at the chosen format and the crop applies.                                                                                                                                        |
+| ○    | Drifted   | Another client has taken the format and the holder is taking it back. About four tenths of a second; an ○ that persists means the holder is being overruled (see the last of the maintenance notes). |
+| ◐    | Starting  | The hold is being switched on: taking the format, then applying the preset. Around three seconds.                                                                                                    |
+| ◌    | Off       | The hold is switched off and the camera is released.                                                                                                                                                 |
+| ✕    | Failed    | `camhold.jxa` only. A start did not produce a working hold and the camera was released. The state line gives the reason.                                                                             |
+| ◌    | No camera | `camhold.jxa` only. The camera was detached; the state line says whether the hold starts when it returns.                                                                                            |
 
-Opening it shows the state in words, with the duration of the last glitch while holding, above these items:
+Opening it shows the state in words above these items: the duration of the last glitch while holding, or `preset failed (exit N)` after a re-applied preset failed.
 
 | Item                                 | What it does                                                                                                                                                                                                      |
 | ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -130,35 +171,83 @@ There is deliberately nothing here for adjusting the timings. An earlier version
 
 ### Turning the hold off and on
 
-**Off genuinely releases the camera.** The capture session stops, so the camera light goes out and other clients have the device to themselves — `camhold` is not holding a format, not watching frames, and not correcting anything. The application stays in the menu bar, which is the difference between this and Quit.
+**Off genuinely releases the camera.** The capture session stops, so the camera light goes out and other clients have the device to themselves — the holder is not holding a format, not watching frames, and not correcting anything. The application stays in the menu bar, which is the difference between this and Quit.
 
 **On repeats the whole launch sequence**, because that is the only thing that reliably leaves the camera in the right state: start the session, half a second to settle, take the format, two seconds for it to take, then `set-camera-defaults.sh`. It takes about three seconds, during which the icon shows ◐. The preset is re-applied every time rather than conditionally — the pan/tilt/zoom registers do survive a high-format episode on their own, but nothing stops another application from writing its own values while the hold is off, and re-applying is cheap next to being wide on a call.
 
 Switching off during those three seconds cancels the start rather than racing it: the sequence in flight notices it has been superseded and abandons itself instead of re-taking the format after the release.
 
-**`pgrep` no longer answers "is the camera held".** With the hold off, `camhold` and `hold-camera.sh` are both still running — the application is resident by design. So `pgrep -fl camhold` now means "is the holder app running", and the menu bar icon is the only thing that says whether the camera is actually held. `toggle-hold-camera.sh` is unchanged and still starts and stops the whole application; it does not know about the hold switch.
+**A start that does not work says so** (`camhold.jxa` only). When the start sequence ends, the hold is `holding` only if frames arrived, the format was written or the frames already have the right size, and the preset exited 0. Otherwise the camera is released, the log says `hold failed: <reason>; camera released`, and the icon shows ✕. The reasons are `no frames from the camera`, `could not take the format`, `the preset could not be run`, and `the preset failed (exit N)`. Turning the hold on again retries; turning it off clears the failure. A re-applied preset that fails while the hold is working does not end the hold: it stays on, and the state line shows `preset failed (exit N)` until a later preset succeeds.
+
+**The process running no longer means the camera is held.** With the hold off, the holder and `hold-camera.sh` are both still running — the application is resident by design. The menu bar icon and `camhold-ctl.sh status` say whether the camera is actually held. `toggle-hold-camera.sh` still starts and stops the whole application; it does not know about the hold switch.
+
+## Control from the command line
+
+`camhold-ctl.sh` switches a running `camhold.jxa` the way its menu items do, whether or not the menu bar item is present. It never starts a holder; `hold-camera.sh` or the login agent does that.
+
+```bash
+~/Workspace/uvcc/camhold-ctl.sh status   # the state, e.g. "off" or "holding"
+~/Workspace/uvcc/camhold-ctl.sh on       # switch the hold on; waits and prints the result
+~/Workspace/uvcc/camhold-ctl.sh off      # switch it off and release the camera
+~/Workspace/uvcc/camhold-ctl.sh toggle   # off if holding or starting, on otherwise
+~/Workspace/uvcc/camhold-ctl.sh preset   # re-apply the preset; only while holding
+~/Workspace/uvcc/camhold-ctl.sh quit     # stop the holder; under the agent, it stays stopped
+```
+
+The commands carry the menu's guards: `on` acts when the hold is off or failed, and is remembered when there is no camera; `off` stops a hold that is holding or starting, and clears a failure; `preset` runs only while holding. `status`, `on`, `off`, and `preset` print the state as `<state>` or `<state>: <detail>`, where the state is `off`, `starting`, `holding`, `drifted`, `failed`, or `no-camera`, and the detail is the reason for `failed` or a failed preset.
+
+| Exit | Meaning                                                                |
+| ---- | ---------------------------------------------------------------------- |
+| 0    | Done.                                                                  |
+| 1    | No holder is running, or it did not respond in time.                   |
+| 2    | The hold did not come on, or the preset failed. The reason is printed. |
+
+The commands travel as a distributed notification, `com.dweibel.camhold.control`, posted through `/usr/bin/osascript`, and the holder answers in `~/Library/Caches/camhold/state`: one line, `<state> <pid> <presets run> [detail]`, rewritten on every change. `status` checks that the recorded PID is a live `camhold.jxa`, because a killed holder leaves its last line behind. Any process in the login session can post the notification; all it can do is switch this hold. The Swift holder has neither the notification nor the state file, so `camhold-ctl.sh` reports `not running` under `CAMHOLD_IMPL=binary` or `script`.
 
 ## Checking state
 
-The holder application is running when this prints a process:
-
 ```bash
-pgrep -fl camhold
+~/Workspace/uvcc/camhold-ctl.sh status
 ```
 
-That says the application is running, not that the camera is held — the hold can be switched off from the menu while the process stays resident. The menu bar icon is the authority on whether the camera is currently held.
+prints the hold's state, or `not running` with exit 1 when there is no `camhold.jxa`. The menu bar icon says the same.
 
-The log of the current or last run:
+The log of the login agent's holder is `~/Library/Logs/hold-camera.log`. The log of a holder started by the toggle is:
 
 ```bash
 cat "$TMPDIR/hold-camera.log"
 ```
 
-If the toggle ever loses track of the holder, for example after the machine sleeps, stop it by hand:
+### After the machine sleeps
+
+`camhold.jxa` recovers by itself. A sleep detaches the camera and re-attaches it a few seconds after the wake, and the camera object the holder had does not survive that, so the holder looks the camera up again and builds a new capture session:
+
+| Event                                  | What the holder does                                                |
+| -------------------------------------- | ------------------------------------------------------------------- |
+| The machine wakes                      | Rebuilds 3 seconds later.                                           |
+| The held camera is detached            | Drops the session and enters `no-camera`.                           |
+| A camera matching `--name` is attached | Rebuilds 2 seconds later.                                           |
+| No camera at a rebuild                 | Enters `no-camera` and looks again every 30 seconds, as a backstop. |
+
+If the hold was on, it is switched on again by the full start sequence, which re-applies the preset. That matters: over a sleep on 2026-12-01 the camera's registers went back to neutral, pan/tilt 0 0 and zoom 100. `on` while there is no camera is remembered. At startup, a missing camera still exits 2; waiting applies only to a holder that had the camera and lost it. The log lines are `woke from sleep; rebuilding the camera session`, `camera detached; waiting for it`, `camera attached; rebuilding the camera session`, and `camera session rebuilt`.
+
+This has been run with a USB reset of the camera standing in for the re-attach, and with the wake handler started by hand, from a terminal and under the agent. A real sleep and wake with this holder has not been run yet.
+
+The Swift holder (`CAMHOLD_IMPL=binary` or `script`) does none of this: after a sleep it keeps running, but the hold stops working until it is restarted. `restart-hold-camera.sh` restarts the login agent, stops any holder the toggle started so only one is left, and posts a notification saying whether the new process came up:
 
 ```bash
-pkill -TERM -f uvcc/camhold
+~/Workspace/uvcc/restart-hold-camera.sh
 ```
+
+With `camhold.jxa` it is for a holder that is stuck or gone, not the routine answer to a sleep. The agent comes back with the hold off, as at login, so switch it on afterwards. A `.command` file on the Desktop that runs it works the same way as the one under [Desktop icon](#desktop-icon).
+
+If the toggle ever loses track of the holder, stop it by hand. The pattern is anchored, so it matches the holder and not an editor or pager open on the file:
+
+```bash
+pkill -TERM -f "^/usr/bin/osascript -l JavaScript ${HOME}/Workspace/uvcc/camhold\.jxa( |$)"
+```
+
+For the compiled holder, use `"^${HOME}/Workspace/uvcc/camhold( |$)"`. Under the login agent this stops the holder for good: `hold-camera.sh` exits 0, so launchd does not relaunch it.
 
 ## Changing the format
 
@@ -237,10 +326,12 @@ Expect roughly 50 ms plus the camera's own format-switch time. `camhold` logs th
 
 ### Things that will bite the next person
 
-- **The binary is gitignored, and the rebuild guard compares timestamps rather than content.** `hold-camera.sh` rebuilds when `camhold.swift` is newer than `camhold`, which catches the ordinary edit-then-run case but not an inverted one. If the binary's mtime ends up newer than a source it predates, the guard stays quiet and the stale build runs. That happened after the 2026-10-02 `--settle`/`--retry` change: `camhold` was 97 seconds newer than `camhold.swift` while still carrying the pre-change usage string, so `hold-camera.sh` passed two flags the binary did not know and every launch died on `usage: camhold [--name C925e] [--size 1024x576] [--verbose]`. How the two mtimes came to be inverted was not established — a `git checkout`, a restored file, or a build from a stale editor buffer will each do it. The tell is that the usage line the binary prints is missing a flag the source defines; compare `strings camhold | grep usage` against `camhold.swift` when the hold fails at startup, and rebuild with `swiftc -O -o camhold camhold.swift`. A content hash in place of the `-nt` test would close this, at the cost of a tracked-script change. If you ever bypass the script and run `./camhold` directly, rebuild by hand.
-- **Endpoint security can block `node_modules/usb`, and the error never names it.** This machine runs ThreatLocker and CrowdStrike Falcon as endpoint-security extensions. ThreatLocker allowlists by content hash, so `npm install` — which replaces `usb`'s prebuilt `node.napi.node` with a new hash — can leave the preset half of the arrangement dead until the new file is approved. It surfaces as a `dlopen` failure from `set-camera-defaults.sh`, reading `mmap(size=0x8BA00) failed with errno=1`. That `errno=1` is `EPERM`: the kernel refused to map an intact, correctly signed file, which is why the message looks like corruption and is not. Two checks separate a block from a genuinely broken module: another native module in the same tree still loads (`node -e 'require("node_modules/@unrs/resolver-binding-darwin-arm64/resolver.darwin-arm64.node")'`), and re-signing or relocating the `usb` file changes nothing. Ad-hoc re-signing and thinning the universal binary to its arm64 slice both look like fixes in a scratch directory and are not — approval is the fix, after which the original file loads untouched. Note the camera hold itself survives this: `camhold` is Swift and talks to AVFoundation, so the format is still held and only the pan/tilt/zoom preset goes missing. A freshly built `camhold` can be killed on its first runs for the same reason, with exit 137 and no output, until the approval propagates.
-- **Rebuilding `camhold` resets its macOS camera permission.** TCC grants access to a specific binary hash, so a fresh build is a new subject and the first run prompts again, or is killed outright if the prompt is suppressed. Expect to re-allow after a rebuild; this is also why a permission failure right after an edit is not evidence that the edit broke something. The same hash change is what ThreatLocker sees, so a rebuilt `camhold` can also die with exit 137 and no output until the new binary is approved — including the build that first added the menu bar item.
-- **The 2 s wait before applying the preset is load-bearing.** `set-camera-defaults.sh` must run after the low format is in effect, because pan has no room to move until the crop exists. The same reasoning puts zoom before pan inside that script, with its own 0.5 s gap.
-- **`camhold` reacting but never succeeding looks like it has stopped working.** Repeated `re-asserted` lines with no `back to …` line following means another client is winning the format war and the backoff has stretched toward its ceiling. The holder is working; it is being overruled.
-- **The saved timings are a third input that nothing warns about.** `~/.camholdrc` is written by the menu and read at startup, so a holder launched with neither variable set may come up at timings chosen weeks ago rather than at `0.05` / `0.2`. The menu's second line always shows what is actually in effect, and deleting the file restores the defaults. This is also why `hold-camera.sh` forwards a timing flag only when the variable is set: defaulting in the shell would make every launch pass a flag, and a flag beats the file, which would leave the menu able to save a value that never came back.
-- **No automated test covers any of this.** `npm test` is lint only and does not touch Swift. Verification is a real call with a real camera, watching the log. The menu bar item is no different: there is no way to assert on a status item from a lint run.
+- **The binary is gitignored, and the rebuild guard compares timestamps rather than content.** This applies only under `CAMHOLD_IMPL=binary`; the default holder is never built. `hold-camera.sh` rebuilds when `camhold.swift` is newer than `camhold`, which catches the ordinary edit-then-run case but not an inverted one. If the binary's mtime ends up newer than a source it predates, the guard stays quiet and the stale build runs. That happened after the 2026-10-02 `--settle`/`--retry` change: `camhold` was 97 seconds newer than `camhold.swift` while still carrying the pre-change usage string, so `hold-camera.sh` passed two flags the binary did not know and every launch died on `usage: camhold [--name C925e] [--size 1024x576] [--verbose]`. How the two mtimes came to be inverted was not established — a `git checkout`, a restored file, or a build from a stale editor buffer will each do it. The tell is that the usage line the binary prints is missing a flag the source defines; compare `strings camhold | grep usage` against `camhold.swift` when the hold fails at startup, and rebuild with `swiftc -O -o camhold camhold.swift`. A content hash in place of the `-nt` test would close this, at the cost of a tracked-script change. If you ever bypass the script and run `./camhold` directly, rebuild by hand.
+- **Endpoint security can block `node_modules/usb`, and the error never names it.** This applies only under `CAMPRESET_IMPL=uvcc`; the default preset does not load the module. This machine runs ThreatLocker and CrowdStrike Falcon as endpoint-security extensions. ThreatLocker allowlists by content hash, so `npm install` — which replaces `usb`'s prebuilt `node.napi.node` with a new hash — can leave the preset half of the arrangement dead until the new file is approved. It surfaces as a `dlopen` failure from `set-camera-defaults.sh`, reading `mmap(size=0x8BA00) failed with errno=1`. That `errno=1` is `EPERM`: the kernel refused to map an intact, correctly signed file, which is why the message looks like corruption and is not. Two checks separate a block from a genuinely broken module: another native module in the same tree still loads (`node -e 'require("node_modules/@unrs/resolver-binding-darwin-arm64/resolver.darwin-arm64.node")'`), and re-signing or relocating the `usb` file changes nothing. Ad-hoc re-signing and thinning the universal binary to its arm64 slice both look like fixes in a scratch directory and are not — approval is the fix, after which the original file loads untouched. Note the camera hold itself survives this: the holder talks to AVFoundation and never loads the module, so the format is still held and only the pan/tilt/zoom preset goes missing. A freshly built `camhold` can be killed on its first runs for the same reason, with exit 137 and no output, until the approval propagates; on 2026-12-01 the binary of 2026-10-14 was killed that way though it had not changed, which is why the default holder is now `camhold.jxa`. A block can also arrive without an install: on 2026-12-01 the module failed this way though the file had not changed since 2026-09-22, and why the approval lapsed was not established.
+- **`set-camera-defaults.jxa` depends on how osascript's Objective-C bridge behaves, which Apple does not document in this detail.** The rules it relies on were measured on 2026-12-01 and are written as comments beside the code they constrain: the USB request structure is passed as one integer, a request length of 4096 corrupts that integer without an error, bytes cross the bridge as base64, and an `NSError` must never be read back. If a macOS update makes it fail, `CAMPRESET_IMPL=uvcc` is the way back, provided the `usb` module is approved at that point. It has been run on arm64 only.
+- **The default arrangement runs on Apple's binaries alone, and that is its dependency.** With both defaults, the hold is `camhold.jxa` and `set-camera-defaults.jxa` under `/usr/bin/osascript`, started by `/bin/bash`, plus `ps`, `tee`, and other system tools. Nothing in this repository is an executable ThreatLocker has to approve, and an edit to either `.jxa` file produces no new hash: on 2026-12-01 a log line in `camhold.jxa` was changed and run, from a terminal and under the login agent, with no kill. The exposures that remain are not this repository's: a macOS update that changes osascript's Objective-C bridge, or an endpoint-security policy that starts judging scripts run by osascript. If either happens, `CAMHOLD_IMPL=script` (with the Command Line Tools) or `binary` (with a new approval) is the way back, for the holder, and `CAMPRESET_IMPL=uvcc` for the preset.
+- **`camhold.jxa` depends on how osascript's Objective-C bridge behaves, as `set-camera-defaults.jxa` does.** The rules were measured on 2026-12-01 and are written as comments beside the code they constrain. The sample-buffer delegate protocol is deliberately not declared, because declaring it delivers frames the C calls cannot read. 64-bit integers come back as strings and are converted with `Number()`; the first version reported `camera access denied` for that reason alone. An `NSError` is never read back, because doing so crashes osascript. Every callback runs on the main thread and wraps its body so that an error logs `internal error: …` and exits 5 instead of leaving a holder that looks alive and does nothing. It has been run on arm64 only.
+- **Rebuilding `camhold` resets its macOS camera permission.** This applies only under `CAMHOLD_IMPL=binary`. TCC grants access to a specific binary hash, so a fresh build is a new subject and the first run prompts again, or is killed outright if the prompt is suppressed. Expect to re-allow after a rebuild; this is also why a permission failure right after an edit is not evidence that the edit broke something. The same hash change is what ThreatLocker sees, so a rebuilt `camhold` can also die with exit 137 and no output until the new binary is approved — including the build that first added the menu bar item.
+- **The 2 s wait before applying the preset is load-bearing.** `set-camera-defaults.sh` must run after the low format is in effect, because pan has no room to move until the crop exists. The same reasoning puts zoom before pan inside that script, with its own 0.5 s gap. `camhold.jxa` keeps the same 2 s between taking the format and running the preset when the hold is switched on, and under `CAMHOLD_IMPL=script` the launcher's 2 s starts only once the holder has logged `holding … at`.
+- **The holder reacting but never succeeding looks like it has stopped working.** Repeated `re-asserted` lines with no `back to …` line following means another client is winning the format war and the backoff has stretched toward its ceiling. The holder is working; it is being overruled.
+- **Almost no automated test covers any of this.** `npm test` is lint only and sees neither Swift nor `.jxa`. `camhold-test.jxa` unit-tests the hardware-free parts of `camhold.jxa` — the drift and backoff logic, argument parsing, how a start is judged, and the one-holder check — and is run by hand with `/usr/bin/osascript -l JavaScript camhold-test.jxa`. Everything else is verified with a real camera, watching the log. The menu bar item is no different: there is no way to assert on a status item from a lint run.

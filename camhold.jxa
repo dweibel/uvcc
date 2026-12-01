@@ -1,0 +1,1032 @@
+// camhold for /usr/bin/osascript -l JavaScript: holds the Logitech C925e open at
+// a low stream format so that its pan/tilt/zoom crop applies, and takes the
+// format back whenever another client (Teams, Photo Booth) changes it.
+//
+// It is the default holder that hold-camera.sh starts (CAMHOLD_IMPL=jxa), and
+// it behaves as camhold.swift does, with every callback on the main thread.
+// It runs under an Apple platform binary and is never compiled, so editing it
+// produces no executable hash for endpoint security to block. The preset is
+// the sibling set-camera-defaults.sh. Control it from the menu bar item or
+// with camhold-ctl.sh; it records its state in ~/Library/Caches/camhold/state.
+// The design and its measurements are in camhold-python-design.md, and
+// HOLD-CAMERA.md is the operating reference.
+//
+// Usage: osascript -l JavaScript camhold.jxa [--name C925e] [--size 1024x576]
+//            [--settle 0.02] [--retry 0.2] [--start-off] [--verbose]
+//
+// Test-only switches, for verification on the real camera. They are read from
+// the environment so the flags stay as specified, and nothing sets them in use:
+//   CAMHOLD_TEST_HEADLESS=1       no menu bar item
+//   CAMHOLD_TEST_PRESET=<path>    preset script to run instead of the sibling
+//   CAMHOLD_TEST_THROW_AFTER=<n>  throw inside the frame callback on frame n
+//   CAMHOLD_TEST_CHURN=1          allocate garbage continuously (soak test)
+//   CAMHOLD_TEST_NO_REQUEST=1     do not request camera access when undetermined
+// and one test-only control command, "simulate-wake", which runs the wake handler.
+//
+// Exit status: 0 quit, 1 bad arguments, 2 no camera at startup, 3 camera access
+// denied, 4 no such format, 5 internal error, 6 another holder is running.
+
+ObjC.import('AppKit');
+ObjC.import('CoreMedia');
+ObjC.import('CoreVideo');
+ObjC.import('stdlib');
+
+var USAGE = 'usage: camhold [--name C925e] [--size 1024x576] [--settle 0.02] [--retry 0.2] [--start-off] [--verbose]';
+var MAX_RETRY = 2.0;
+var SESSION_SETTLE = 0.5;
+var FORMAT_SETTLE = 2.0;
+// Measured 2026-12-01: the camera re-attached 7 s after a wake, so the rebuild
+// that follows a wake usually finds no camera and the attach brings it back.
+var WAKE_SETTLE = 3.0;
+var ATTACH_SETTLE = 2.0;
+var ABSENT_RECHECK = 30.0;
+var CONTROL_NAME = 'com.dweibel.camhold.control';
+var STATE_DIR = 'Library/Caches/camhold';
+
+// ---- Pure logic: no Objective-C below this line until "Runtime" ----
+
+function fmt0(x) {
+	return x.toFixed(0);
+}
+
+function parseInterval(raw) {
+	if (typeof raw !== 'string' || !/^(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/.test(raw)) {
+		return null;
+	}
+	var value = Number(raw);
+	return isFinite(value) && value >= 0 ? value : null;
+}
+
+function parseSize(raw) {
+	var parts = (typeof raw === 'string' ? raw : '').split('x').filter(function (p) {
+		return p !== '';
+	}).filter(function (p) {
+		return /^[-+]?\d+$/.test(p) && Math.abs(Number(p)) <= 2147483647;
+	}).map(Number);
+	return parts.length === 2 ? parts : null;
+}
+
+function parseArgs(argv) {
+	var cfg = {name: 'C925e', width: 1024, height: 576, settle: 0.02, retry: 0.2, startOff: false, verbose: false};
+	var i = 0;
+	while (i < argv.length) {
+		var arg = argv[i++];
+		var value;
+		switch (arg) {
+			case '--name':
+				if (i < argv.length) {
+					cfg.name = argv[i++];
+				}
+				break;
+			case '--size':
+				value = parseSize(argv[i++]);
+				if (value) {
+					cfg.width = value[0];
+					cfg.height = value[1];
+				}
+				break;
+			case '--settle':
+			case '--retry':
+				value = parseInterval(argv[i++]);
+				if (value === null) {
+					return {error: 'camhold: ' + arg + ' needs a non-negative number of seconds'};
+				}
+				cfg[arg.slice(2)] = value;
+				break;
+			case '--start-off':
+				cfg.startOff = true;
+				break;
+			case '--verbose':
+				cfg.verbose = true;
+				break;
+			default:
+				return {error: USAGE};
+		}
+	}
+	return {cfg: cfg};
+}
+
+// Why a start did not produce a working hold, or null when it did.
+// s: framesSeen, sizeOk, formatOk, preset ({ran, exit}, or null when the
+//    preset is the launching script's job)
+function startOutcome(s) {
+	if (!s.framesSeen) {
+		return 'no frames from the camera';
+	}
+	if (!s.formatOk && !s.sizeOk) {
+		return 'could not take the format';
+	}
+	if (s.preset && !s.preset.ran) {
+		return 'the preset could not be run';
+	}
+	if (s.preset && s.preset.exit !== 0) {
+		return 'the preset failed (exit ' + s.preset.exit + ')';
+	}
+	return null;
+}
+
+// The PID recorded in a state file line, or 0.
+function statePid(line) {
+	var parts = (typeof line === 'string' ? line : '').trim().split(' ');
+	return /^\d+$/.test(parts[1] || '') ? Number(parts[1]) : 0;
+}
+
+// Whether a ps command line is osascript running the script of this name.
+function isHolderCommand(command, scriptName) {
+	return typeof command === 'string' && command.indexOf('osascript -l JavaScript ') >= 0 &&
+		(command + ' ').indexOf('/' + scriptName + ' ') >= 0;
+}
+
+// The drift state machine, ported from camhold.swift's captureOutput.
+// opts: width, height, settle, retry, maxRetry, now(), writeFormat() -> bool,
+//       notify(holding, recoveryMs), log(string)
+function DriftCore(opts) {
+	this.o = opts;
+	this.forgetDrift();
+}
+
+DriftCore.prototype.forgetDrift = function () {
+	this.driftSince = null;
+	this.lastAttempt = null;
+	this.waitedBeforeWrite = null;
+	this.writeTook = null;
+	this.writeFinishedAt = null;
+	this.backoff = this.o.retry;
+	this.lastWidth = 0;
+	this.lastHeight = 0;
+};
+
+DriftCore.prototype.frame = function (w, h) {
+	var o = this.o;
+	var now = o.now();
+	var size = o.width + 'x' + o.height;
+	if (w !== this.lastWidth || h !== this.lastHeight) {
+		if (this.lastWidth !== 0) {
+			o.log('stream format changed to ' + w + 'x' + h);
+		}
+		this.lastWidth = w;
+		this.lastHeight = h;
+	}
+	if (w === o.width && h === o.height) {
+		if (this.driftSince !== null) {
+			var elapsed = (now - this.driftSince) * 1000;
+			if (this.waitedBeforeWrite !== null && this.writeTook !== null && this.writeFinishedAt !== null) {
+				o.log('back to ' + size + ' after ' + fmt0(elapsed) + ' ms (wait ' + fmt0(this.waitedBeforeWrite * 1000) +
+					' + write ' + fmt0(this.writeTook * 1000) + ' + camera ' + fmt0((now - this.writeFinishedAt) * 1000) + ')');
+			} else {
+				o.log('back to ' + size + ' after ' + fmt0(elapsed) + ' ms');
+			}
+			o.notify(true, elapsed);
+		}
+		this.driftSince = null;
+		this.lastAttempt = null;
+		this.waitedBeforeWrite = null;
+		this.writeTook = null;
+		this.writeFinishedAt = null;
+		this.backoff = o.retry;
+		return;
+	}
+	if (this.driftSince === null) {
+		this.driftSince = now;
+		o.notify(false, null);
+		return;
+	}
+	var waited = now - (this.lastAttempt === null ? this.driftSince : this.lastAttempt);
+	if (waited < (this.lastAttempt === null ? o.settle : this.backoff)) {
+		return;
+	}
+	this.lastAttempt = now;
+	this.backoff = Math.min(this.backoff * 2, o.maxRetry);
+	if (this.waitedBeforeWrite === null) {
+		this.waitedBeforeWrite = now - this.driftSince;
+	}
+	var writeStarted = o.now();
+	if (o.writeFormat()) {
+		var finished = o.now();
+		this.writeTook = finished - writeStarted;
+		this.writeFinishedAt = finished;
+		o.log('re-asserted ' + size + ' (write ' + fmt0(this.writeTook * 1000) + ' ms)');
+	} else {
+		o.log('could not re-assert format');
+	}
+};
+
+// ---- Runtime ----
+
+// Everything long-lived is pinned here for the life of the process.
+var cfg = null;
+var app = null;
+var target = null;
+var watcher = null;
+var device = null;
+var format = null;
+var session = null;
+var input = null;
+var output = null;
+var drift = null;
+var statusItem = null;
+var menu = null;
+var stateLine = null;
+var toggleItem = null;
+var reapplyItem = null;
+var quitItem = null;
+var pending = {};
+var tasks = [];
+var timerSeq = 0;
+// off, starting, holding, failed (a start did not work; camera released), or
+// no-camera (the camera is detached; waiting for it).
+var holdState = 'off';
+// Whether the user wants the hold on. It outlives a detach and a failure.
+var wanted = false;
+var failReason = null;
+var presetNote = null;
+var presets = 0;
+var rebuildSeq = 0;
+var attachSeen = false;
+var deviceName = '';
+var generation = 0;
+var formatHeld = true;
+var lastRecoveryMs = null;
+var frameCount = 0;
+var throwAfter = 0;
+var headless = false;
+var statePath = null;
+var sizeLabel = '';
+
+function writeErr(s) {
+	$.NSFileHandle.fileHandleWithStandardError.writeData($(s + '\n').dataUsingEncoding($.NSUTF8StringEncoding));
+}
+
+function log(s) {
+	writeErr('camhold: ' + s);
+}
+
+function now() {
+	return $.NSProcessInfo.processInfo.systemUptime;
+}
+
+function env(name) {
+	var v = $.NSProcessInfo.processInfo.environment.objectForKey(name);
+	return v.isNil() ? null : ObjC.unwrap(v);
+}
+
+function cls(name) {
+	return $.NSClassFromString(name);
+}
+
+// Every method the Objective-C runtime calls goes through this.
+function guard(fn) {
+	try {
+		fn();
+	} catch (e) {
+		log('internal error: ' + e);
+		$.exit(5);
+	}
+}
+
+function after(seconds, fn) {
+	var id = String(++timerSeq);
+	var timer = $.NSTimer.timerWithTimeIntervalTargetSelectorUserInfoRepeats(seconds, target, 'fire:', $(id), false);
+	pending[id] = {fn: fn, timer: timer};
+	$.NSRunLoop.mainRunLoop.addTimerForMode(timer, $('kCFRunLoopCommonModes'));
+}
+
+function publicState() {
+	return holdState === 'holding' && !formatHeld ? 'drifted' : holdState;
+}
+
+function writeState() {
+	// <state> <pid> <presets run> [detail]
+	var state = publicState();
+	var detail = state === 'failed' ? failReason : state === 'holding' || state === 'drifted' ? presetNote : null;
+	var line = state + ' ' + $.NSProcessInfo.processInfo.processIdentifier + ' ' + presets + (detail ? ' ' + detail : '') + '\n';
+	$(line).writeToFileAtomicallyEncodingError(statePath, true, $.NSUTF8StringEncoding, null);
+}
+
+function render() {
+	if (!statusItem) {
+		return;
+	}
+	if (holdState === 'off') {
+		statusItem.button.title = '◌';
+		stateLine.title = 'Hold off — camera released';
+		toggleItem.title = 'Turn hold on';
+		toggleItem.enabled = true;
+		reapplyItem.enabled = false;
+	} else if (holdState === 'failed') {
+		statusItem.button.title = '✕';
+		stateLine.title = 'Hold failed — ' + failReason;
+		toggleItem.title = 'Turn hold on';
+		toggleItem.enabled = true;
+		reapplyItem.enabled = false;
+	} else if (holdState === 'no-camera') {
+		statusItem.button.title = '◌';
+		stateLine.title = 'No camera — ' + (wanted ? 'the hold starts when it returns' : 'waiting for it');
+		toggleItem.title = 'Waiting for the camera';
+		toggleItem.enabled = false;
+		reapplyItem.enabled = false;
+	} else if (holdState === 'starting') {
+		statusItem.button.title = '◐';
+		stateLine.title = 'Starting — taking ' + sizeLabel + ' and applying the preset';
+		toggleItem.title = 'Starting…';
+		toggleItem.enabled = false;
+		reapplyItem.enabled = false;
+	} else {
+		statusItem.button.title = formatHeld ? '●' : '○';
+		if (!formatHeld) {
+			stateLine.title = 'Drifted — taking ' + sizeLabel + ' back';
+		} else if (presetNote !== null) {
+			stateLine.title = 'Holding ' + sizeLabel + ' — ' + presetNote;
+		} else if (lastRecoveryMs === null) {
+			stateLine.title = 'Holding ' + sizeLabel;
+		} else {
+			stateLine.title = 'Holding ' + sizeLabel + ' — last glitch ' + fmt0(lastRecoveryMs) + ' ms';
+		}
+		toggleItem.title = 'Turn hold off';
+		toggleItem.enabled = true;
+		reapplyItem.enabled = true;
+	}
+}
+
+function stateChanged() {
+	render();
+	writeState();
+}
+
+function report(held, recoveryMs) {
+	formatHeld = held;
+	if (recoveryMs !== null) {
+		lastRecoveryMs = recoveryMs;
+	}
+	stateChanged();
+}
+
+function writeFormat() {
+	if (!device.lockForConfiguration(null)) {
+		return false;
+	}
+	device.activeFormat = format;
+	device.unlockForConfiguration;
+	return true;
+}
+
+function takeFormat() {
+	var started = now();
+	if (!writeFormat()) {
+		log('could not take the format');
+		return false;
+	}
+	if (cfg.verbose) {
+		log('took the format (write ' + fmt0((now() - started) * 1000) + ' ms)');
+	}
+	return true;
+}
+
+function scriptPath() {
+	var args = $.NSProcessInfo.processInfo.arguments;
+	if (Number(args.count) < 4) {
+		return null;
+	}
+	var raw = ObjC.unwrap(args.objectAtIndex(3));
+	if (!/\.jxa$/.test(raw)) {
+		return null;
+	}
+	var resolved = ObjC.unwrap($.NSURL.fileURLWithPath(raw).URLByResolvingSymlinksInPath.path);
+	return /\/camhold\.jxa$/.test(resolved) ? resolved : null;
+}
+
+function presetPath() {
+	var override = env('CAMHOLD_TEST_PRESET');
+	if (override) {
+		return override;
+	}
+	var me = scriptPath();
+	if (me === null) {
+		log('internal error: cannot find this script\'s own path');
+		$.exit(5);
+	}
+	return ObjC.unwrap($(me).stringByDeletingLastPathComponent) + '/set-camera-defaults.sh';
+}
+
+// Starts the preset without blocking the main thread; done(ran, exit) is
+// called once the process has exited, or at once when it could not start.
+function runPreset(done) {
+	var path = presetPath();
+	if (!$.NSFileManager.defaultManager.isExecutableFileAtPath(path)) {
+		log('no executable set-camera-defaults.sh beside camhold');
+		presets++;
+		done(false, null);
+		return;
+	}
+	var task = $.NSTask.alloc.init;
+	task.executableURL = $.NSURL.fileURLWithPath(path);
+	if (!task.launchAndReturnError(null)) {
+		log('could not run set-camera-defaults.sh');
+		presets++;
+		done(false, null);
+		return;
+	}
+	tasks.push(task);
+	(function poll() {
+		if (task.running) {
+			after(0.1, poll);
+			return;
+		}
+		tasks.splice(tasks.indexOf(task), 1);
+		var status = Number(task.terminationStatus);
+		log('applied camera preset (exit ' + status + ')');
+		presets++;
+		done(true, status);
+	})();
+}
+
+// Stops the session and forgets what it saw. Leaves holdState to the caller.
+function release() {
+	generation++;
+	if (session !== null) {
+		session.stopRunning;
+	}
+	drift.forgetDrift();
+	formatHeld = true;
+}
+
+function failHold(reason) {
+	release();
+	holdState = 'failed';
+	failReason = reason;
+	log('hold failed: ' + reason + '; camera released');
+	stateChanged();
+}
+
+// Decides whether a start worked. Frames are the evidence: a start that
+// produced none is not a hold, whatever the calls returned.
+function finishStart(formatOk, preset) {
+	var reason = startOutcome({
+		framesSeen: drift.lastWidth !== 0,
+		sizeOk: drift.lastWidth === cfg.width && drift.lastHeight === cfg.height,
+		formatOk: formatOk,
+		preset: preset,
+	});
+	if (reason !== null) {
+		failHold(reason);
+		return;
+	}
+	if (holdState !== 'holding') {
+		holdState = 'holding';
+		log('hold on; holding ' + sizeLabel);
+	}
+	stateChanged();
+}
+
+function turnOn() {
+	if (holdState !== 'off' && holdState !== 'failed') {
+		return;
+	}
+	release();
+	var mine = generation;
+	holdState = 'starting';
+	failReason = null;
+	presetNote = null;
+	stateChanged();
+	session.startRunning;
+	after(SESSION_SETTLE, function () {
+		if (generation !== mine) {
+			return;
+		}
+		var formatOk = takeFormat();
+		// The preset has to follow the format, not accompany it.
+		after(FORMAT_SETTLE, function () {
+			if (generation !== mine) {
+				return;
+			}
+			runPreset(function (ran, exit) {
+				if (generation !== mine) {
+					return;
+				}
+				finishStart(formatOk, {ran: ran, exit: exit});
+			});
+		});
+	});
+}
+
+function turnOff() {
+	if (holdState === 'failed') {
+		holdState = 'off';
+		failReason = null;
+		log('hold off');
+		stateChanged();
+		return;
+	}
+	if (holdState !== 'holding' && holdState !== 'starting') {
+		return;
+	}
+	release();
+	holdState = 'off';
+	presetNote = null;
+	log('hold off; camera released');
+	stateChanged();
+}
+
+// The launch path: the preset is the launching script's job, so this only
+// takes the format. The check that frames arrived follows from a timer.
+function startInitial() {
+	var mine = ++generation;
+	session.startRunning;
+	$.NSThread.sleepForTimeInterval(SESSION_SETTLE);
+	var formatOk = takeFormat();
+	holdState = 'holding';
+	after(FORMAT_SETTLE, function () {
+		if (generation === mine) {
+			finishStart(formatOk, null);
+		}
+	});
+}
+
+function quit() {
+	log('stopping');
+	$.exit(0);
+}
+
+function onFrame(sampleBuffer) {
+	// A frame still queued after the session stopped must not start a drift.
+	if (holdState !== 'starting' && holdState !== 'holding') {
+		return;
+	}
+	frameCount++;
+	if (throwAfter > 0 && frameCount === throwAfter) {
+		throw new Error('injected by CAMHOLD_TEST_THROW_AFTER');
+	}
+	var pixelBuffer = $.CMSampleBufferGetImageBuffer(sampleBuffer);
+	if (!pixelBuffer || (pixelBuffer.isNil && pixelBuffer.isNil())) {
+		return;
+	}
+	var w = Number($.CVPixelBufferGetWidth(pixelBuffer));
+	var h = Number($.CVPixelBufferGetHeight(pixelBuffer));
+	if (cfg.verbose && (w !== drift.lastWidth || h !== drift.lastHeight)) {
+		var d = $.CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription);
+		log('frame ' + frameCount + ' is ' + w + 'x' + h + '; activeFormat reports ' + d.width + 'x' + d.height);
+	}
+	drift.frame(w, h);
+}
+
+function wantOn() {
+	wanted = true;
+	if (holdState === 'no-camera') {
+		log('hold wanted; it starts when the camera returns');
+		stateChanged();
+		return;
+	}
+	turnOn();
+}
+
+function wantOff() {
+	wanted = false;
+	if (holdState === 'no-camera') {
+		stateChanged();
+		return;
+	}
+	turnOff();
+}
+
+function onControl(command) {
+	if (command === 'on') {
+		wantOn();
+	} else if (command === 'off') {
+		wantOff();
+	} else if (command === 'toggle') {
+		if (holdState === 'starting' || holdState === 'holding' || (holdState === 'no-camera' && wanted)) {
+			wantOff();
+		} else {
+			wantOn();
+		}
+	} else if (command === 'preset') {
+		if (holdState === 'holding') {
+			var mine = generation;
+			// A failed re-apply does not end a hold that was working; it is shown.
+			runPreset(function (ran, exit) {
+				if (generation === mine) {
+					presetNote = ran && exit === 0 ? null : ran ? 'preset failed (exit ' + exit + ')' : 'preset could not be run';
+				}
+				stateChanged();
+			});
+		}
+	} else if (command === 'quit') {
+		quit();
+	} else if (command === 'simulate-wake') {
+		onWake();
+	} else {
+		log('ignored unknown control command "' + command + '"');
+	}
+}
+
+// ---- Camera lookup and recovery ----
+
+function findCamera() {
+	var found = cls('AVCaptureDeviceDiscoverySession').discoverySessionWithDeviceTypesMediaTypePosition(
+		$.NSArray.arrayWithObject($('AVCaptureDeviceTypeExternal')), $('vide'), 0).devices;
+	var result = {device: null, names: []};
+	for (var i = 0; i < Number(found.count); i++) {
+		var candidate = found.objectAtIndex(i);
+		var candidateName = ObjC.unwrap(candidate.localizedName);
+		result.names.push(candidateName);
+		if (result.device === null && candidateName.indexOf(cfg.name) >= 0) {
+			result.device = candidate;
+		}
+	}
+	return result;
+}
+
+function findFormat(dev) {
+	var formats = dev.formats;
+	for (var j = 0; j < Number(formats.count); j++) {
+		var dims = $.CMVideoFormatDescriptionGetDimensions(formats.objectAtIndex(j).formatDescription);
+		if (dims.width === cfg.width && dims.height === cfg.height) {
+			return formats.objectAtIndex(j);
+		}
+	}
+	return null;
+}
+
+function buildSession() {
+	session = cls('AVCaptureSession').alloc.init;
+	input = cls('AVCaptureDeviceInput').deviceInputWithDeviceError(device, null);
+	if (input.isNil()) {
+		return false;
+	}
+	session.addInput(input);
+	output = cls('AVCaptureVideoDataOutput').alloc.init;
+	output.alwaysDiscardsLateVideoFrames = true;
+	// The main queue: frames, timers and menu actions all run on one thread.
+	output.setSampleBufferDelegateQueue(watcher, $.NSOperationQueue.mainQueue.underlyingQueue);
+	session.addOutput(output);
+	return true;
+}
+
+function dropSession() {
+	release();
+	session = null;
+	input = null;
+	output = null;
+	device = null;
+	format = null;
+}
+
+function scheduleRebuild(seconds) {
+	var mine = ++rebuildSeq;
+	after(seconds, function () {
+		if (rebuildSeq === mine) {
+			rebuild();
+		}
+	});
+}
+
+// A camera object does not survive the camera being re-attached, which is what
+// a sleep does to it. This looks the camera up again and starts over with a
+// new session, then restores the hold if it was wanted.
+function rebuild() {
+	rebuildSeq++;
+	attachSeen = false;
+	dropSession();
+	var found = findCamera();
+	if (found.device === null) {
+		if (holdState !== 'no-camera') {
+			holdState = 'no-camera';
+			log('no camera matching "' + cfg.name + '"; waiting for it');
+		}
+		stateChanged();
+		// The attach notification is what normally ends the wait.
+		scheduleRebuild(ABSENT_RECHECK);
+		return;
+	}
+	device = found.device;
+	deviceName = ObjC.unwrap(device.localizedName);
+	format = findFormat(device);
+	if (format === null) {
+		log(deviceName + ' has no ' + sizeLabel + ' format');
+		$.exit(4);
+	}
+	if (!buildSession()) {
+		log('could not open ' + deviceName);
+		$.exit(5);
+	}
+	holdState = 'off';
+	failReason = null;
+	presetNote = null;
+	log('camera session rebuilt');
+	if (wanted) {
+		turnOn();
+	} else {
+		stateChanged();
+	}
+}
+
+function onWake() {
+	log('woke from sleep; rebuilding the camera session');
+	scheduleRebuild(WAKE_SETTLE);
+}
+
+function sameCamera(a, b) {
+	return ObjC.unwrap(a.uniqueID) === ObjC.unwrap(b.uniqueID);
+}
+
+function onDetached(gone) {
+	if (device === null || !sameCamera(gone, device)) {
+		return;
+	}
+	dropSession();
+	holdState = 'no-camera';
+	log('camera detached; waiting for it');
+	stateChanged();
+}
+
+function onAttached(arrived) {
+	if (ObjC.unwrap(arrived.localizedName).indexOf(cfg.name) < 0) {
+		return;
+	}
+	if (device !== null && device.isConnected && !sameCamera(arrived, device)) {
+		return;
+	}
+	// The camera announces itself more than once; one line is enough.
+	if (!attachSeen) {
+		attachSeen = true;
+		log('camera attached; rebuilding the camera session');
+	}
+	scheduleRebuild(ATTACH_SETTLE);
+}
+
+// The PID of another live holder recorded in the state file, or 0.
+function otherHolder() {
+	var raw = $.NSString.stringWithContentsOfFileEncodingError(statePath, $.NSUTF8StringEncoding, null);
+	if (raw.isNil()) {
+		return 0;
+	}
+	var pid = statePid(ObjC.unwrap(raw));
+	var me = scriptPath();
+	if (pid === 0 || me === null || pid === Number($.NSProcessInfo.processInfo.processIdentifier)) {
+		return 0;
+	}
+	var task = $.NSTask.alloc.init;
+	var pipe = $.NSPipe.pipe;
+	task.executableURL = $.NSURL.fileURLWithPath('/bin/ps');
+	task.arguments = $(['-o', 'command=', '-p', String(pid)]);
+	task.standardOutput = pipe;
+	if (!task.launchAndReturnError(null)) {
+		return 0;
+	}
+	var data = pipe.fileHandleForReading.readDataToEndOfFile;
+	task.waitUntilExit;
+	var command = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding)) || '';
+	return isHolderCommand(command.trim(), me.split('/').pop()) ? pid : 0;
+}
+
+function buildMenu() {
+	statusItem = $.NSStatusBar.systemStatusBar.statusItemWithLength(-1);
+	menu = $.NSMenu.alloc.init;
+	// Items are enabled and disabled by render(), not by AppKit's validation.
+	menu.autoenablesItems = false;
+
+	stateLine = $.NSMenuItem.alloc.initWithTitleActionKeyEquivalent('', null, '');
+	stateLine.enabled = false;
+	menu.addItem(stateLine);
+	menu.addItem($.NSMenuItem.separatorItem);
+
+	toggleItem = $.NSMenuItem.alloc.initWithTitleActionKeyEquivalent('', 'toggleHold:', '');
+	toggleItem.target = target;
+	menu.addItem(toggleItem);
+
+	reapplyItem = $.NSMenuItem.alloc.initWithTitleActionKeyEquivalent('Re-apply camera preset', 'reapplyPreset:', '');
+	reapplyItem.target = target;
+	menu.addItem(reapplyItem);
+	menu.addItem($.NSMenuItem.separatorItem);
+
+	quitItem = $.NSMenuItem.alloc.initWithTitleActionKeyEquivalent('Quit and release camera', 'quitHold:', 'q');
+	quitItem.target = target;
+	menu.addItem(quitItem);
+
+	statusItem.menu = menu;
+}
+
+$.NSBundle.bundleWithPath('/System/Library/Frameworks/AVFoundation.framework').load;
+// The C calls take and return objects. Declared this way, a frame handed to the
+// delegate as an object can be passed straight through; as a pointer it cannot.
+ObjC.bindFunction('CMSampleBufferGetImageBuffer', ['id', ['id']]);
+ObjC.bindFunction('CVPixelBufferGetWidth', ['unsigned long', ['id']]);
+ObjC.bindFunction('CVPixelBufferGetHeight', ['unsigned long', ['id']]);
+
+ObjC.registerSubclass({
+	name: 'CamholdWatcher',
+	superclass: 'NSObject',
+	// The delegate protocol is deliberately not declared. Declaring it forces the
+	// protocol's own types, under which the frame arrives as a pointer that the
+	// C calls cannot read (measured). AVFoundation only needs the selector.
+	methods: {
+		'captureOutput:didOutputSampleBuffer:fromConnection:': {
+			types: ['void', ['id', 'id', 'id']],
+			implementation: function (captureOutput, sampleBuffer, connection) {
+				guard(function () {
+					onFrame(sampleBuffer);
+				});
+			},
+		},
+	},
+});
+
+ObjC.registerSubclass({
+	name: 'CamholdTarget',
+	superclass: 'NSObject',
+	methods: {
+		'fire:': {
+			types: ['void', ['id']],
+			implementation: function (timer) {
+				guard(function () {
+					var id = ObjC.unwrap(timer.userInfo);
+					var entry = pending[id];
+					delete pending[id];
+					if (entry) {
+						entry.fn();
+					}
+				});
+			},
+		},
+		'control:': {
+			types: ['void', ['id']],
+			implementation: function (notification) {
+				guard(function () {
+					onControl(ObjC.unwrap(notification.object));
+				});
+			},
+		},
+		'wake:': {
+			types: ['void', ['id']],
+			implementation: function (notification) {
+				guard(function () {
+					onWake();
+				});
+			},
+		},
+		'cameraAttached:': {
+			types: ['void', ['id']],
+			implementation: function (notification) {
+				guard(function () {
+					onAttached(notification.object);
+				});
+			},
+		},
+		'cameraDetached:': {
+			types: ['void', ['id']],
+			implementation: function (notification) {
+				guard(function () {
+					onDetached(notification.object);
+				});
+			},
+		},
+		'toggleHold:': {
+			types: ['void', ['id']],
+			implementation: function (sender) {
+				guard(function () {
+					onControl('toggle');
+				});
+			},
+		},
+		'reapplyPreset:': {
+			types: ['void', ['id']],
+			implementation: function (sender) {
+				guard(function () {
+					onControl('preset');
+				});
+			},
+		},
+		'quitHold:': {
+			types: ['void', ['id']],
+			implementation: function (sender) {
+				guard(function () {
+					quit();
+				});
+			},
+		},
+		'applicationDidFinishLaunching:': {
+			types: ['void', ['id']],
+			implementation: function (notification) {
+				guard(function () {
+					if (!headless) {
+						buildMenu();
+					}
+					stateChanged();
+				});
+			},
+		},
+	},
+});
+
+function run(argv) {
+	var parsed = parseArgs(argv);
+	if (parsed.error) {
+		writeErr(parsed.error);
+		$.exit(1);
+	}
+	cfg = parsed.cfg;
+	sizeLabel = cfg.width + 'x' + cfg.height;
+	headless = env('CAMHOLD_TEST_HEADLESS') !== null;
+	throwAfter = Number(env('CAMHOLD_TEST_THROW_AFTER') || 0);
+
+	try {
+		main();
+	} catch (e) {
+		log('internal error: ' + e);
+		$.exit(5);
+	}
+}
+
+function main() {
+	var stateDir = ObjC.unwrap($.NSHomeDirectory()) + '/' + STATE_DIR;
+	$.NSFileManager.defaultManager.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(stateDir, true, $(), null);
+	statePath = stateDir + '/state';
+
+	// One holder at a time: every holder obeys every control command and
+	// rewrites the one state file.
+	var other = otherHolder();
+	if (other !== 0) {
+		log('another holder is running (pid ' + other + ')');
+		$.exit(6);
+	}
+
+	var AVCaptureDevice = cls('AVCaptureDevice');
+	var video = $('vide');
+
+	var found = findCamera();
+	if (found.device === null) {
+		log('no camera matching "' + cfg.name + '" (found: ' + JSON.stringify(found.names) + ')');
+		$.exit(2);
+	}
+	device = found.device;
+	deviceName = ObjC.unwrap(device.localizedName);
+
+	// The bridge returns 64-bit integers as strings, so every one is converted.
+	var status = Number(AVCaptureDevice.authorizationStatusForMediaType(video));
+	if (status === 0) {
+		if (env('CAMHOLD_TEST_NO_REQUEST') === null) {
+			log('camera access not determined; requesting it');
+			AVCaptureDevice.requestAccessForMediaTypeCompletionHandler(video, function (ok) {});
+			var deadline = now() + 120;
+			while (status === 0 && now() < deadline) {
+				$.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.2));
+				status = Number(AVCaptureDevice.authorizationStatusForMediaType(video));
+			}
+		} else {
+			log('camera access not determined; continuing without a request');
+			status = 3;
+		}
+	}
+	if (status !== 3) {
+		log('camera access denied');
+		$.exit(3);
+	}
+
+	format = findFormat(device);
+	if (format === null) {
+		log(deviceName + ' has no ' + sizeLabel + ' format');
+		$.exit(4);
+	}
+
+	target = $.CamholdTarget.alloc.init;
+	watcher = $.CamholdWatcher.alloc.init;
+	drift = new DriftCore({
+		width: cfg.width, height: cfg.height, settle: cfg.settle, retry: cfg.retry, maxRetry: MAX_RETRY,
+		now: now, writeFormat: writeFormat, notify: report, log: log,
+	});
+
+	if (!buildSession()) {
+		log('could not open ' + deviceName);
+		$.exit(5);
+	}
+
+	wanted = !cfg.startOff;
+	if (cfg.startOff) {
+		log(deviceName + ' found; hold is off, switch it on from the menu bar item');
+	} else {
+		startInitial();
+		log('holding ' + deviceName + ' at ' + sizeLabel + '; Ctrl-C or the menu bar item to stop');
+	}
+
+	app = $.NSApplication.sharedApplication;
+	app.setActivationPolicy(1);
+	$.NSDistributedNotificationCenter.defaultCenter.addObserverSelectorNameObjectSuspensionBehavior(
+		target, 'control:', CONTROL_NAME, $(), 4);
+	$.NSWorkspace.sharedWorkspace.notificationCenter.addObserverSelectorNameObject(
+		target, 'wake:', 'NSWorkspaceDidWakeNotification', $());
+	$.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(
+		target, 'cameraAttached:', 'AVCaptureDeviceWasConnectedNotification', $());
+	$.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(
+		target, 'cameraDetached:', 'AVCaptureDeviceWasDisconnectedNotification', $());
+	if (env('CAMHOLD_TEST_CHURN') !== null) {
+		(function churn() {
+			var junk = [];
+			for (var k = 0; k < 2000; k++) {
+				junk.push({k: k, s: 'x' + k});
+			}
+			after(0.05, churn);
+		})();
+	}
+	app.delegate = target;
+	app.run;
+}

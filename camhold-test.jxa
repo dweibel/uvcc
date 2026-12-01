@@ -1,0 +1,156 @@
+// Unit tests for the hardware-free logic in camhold.jxa: the drift core, argument
+// parsing, how a start is judged, and the one-holder check. No camera needed.
+// Run: /usr/bin/osascript -l JavaScript camhold-test.jxa
+ObjC.import('Foundation');
+ObjC.import('stdlib');
+
+function run(argv) {
+	var me = ObjC.unwrap($.NSProcessInfo.processInfo.arguments.objectAtIndex(3));
+	var dir = ObjC.unwrap($.NSURL.fileURLWithPath(me).URLByResolvingSymlinksInPath.path.stringByDeletingLastPathComponent);
+	var src = ObjC.unwrap($.NSString.stringWithContentsOfFileEncodingError(dir + '/camhold.jxa', $.NSUTF8StringEncoding, null));
+	var load = eval;
+	load(src);
+
+	var failures = [];
+	var count = 0;
+	function eq(label, got, want) {
+		count++;
+		if (JSON.stringify(got) !== JSON.stringify(want)) {
+			failures.push(label + ': got ' + JSON.stringify(got) + ', want ' + JSON.stringify(want));
+		}
+	}
+	function rig(overrides) {
+		var r = {t: 100, logs: [], notes: [], writes: 0, writeOk: true, writeCost: 0.2};
+		var opts = {
+			width: 1024, height: 576, settle: 0.02, retry: 0.2, maxRetry: 2.0,
+			now: function () { return r.t; },
+			writeFormat: function () { r.writes++; r.t += r.writeCost; return r.writeOk; },
+			notify: function (h, ms) { r.notes.push([h, ms === null ? null : Math.round(ms)]); },
+			log: function (s) { r.logs.push(s); },
+		};
+		for (var k in overrides || {}) { opts[k] = overrides[k]; }
+		r.core = new DriftCore(opts);
+		r.good = function (dt) { r.t += dt || 0; r.core.frame(1024, 576); };
+		r.bad = function (dt) { r.t += dt || 0; r.core.frame(1920, 1080); };
+		return r;
+	}
+
+	// A steady correct stream says nothing.
+	var a = rig();
+	a.good(); a.good(0.033); a.good(0.033);
+	eq('steady: logs', a.logs, []);
+	eq('steady: notes', a.notes, []);
+
+	// One steal: first off-size frame starts the drift, the write waits for settle.
+	var b = rig();
+	b.good();
+	b.bad(0.033);
+	eq('steal: first bad frame notifies, no write', [b.notes, b.writes], [[[false, null]], 0]);
+	eq('steal: change logged', b.logs, ['stream format changed to 1920x1080']);
+	b.bad(0.010);
+	eq('steal: under settle, no write', b.writes, 0);
+	b.bad(0.023);
+	eq('steal: past settle, one write', b.writes, 1);
+	eq('steal: re-assert logged', b.logs[1], 're-asserted 1024x576 (write 200 ms)');
+	b.good(0.148);
+	eq('steal: three-part line', b.logs.slice(2), [
+		'stream format changed to 1024x576',
+		'back to 1024x576 after 381 ms (wait 33 + write 200 + camera 148)',
+	]);
+	eq('steal: recovery notified', b.notes[1], [true, 381]);
+	eq('steal: state reset', [b.core.driftSince, b.core.lastAttempt, b.core.waitedBeforeWrite, b.core.backoff], [null, null, null, 0.2]);
+
+	// A client that keeps the format: backoff 0.2, 0.4, 0.8, 1.6, 2.0, 2.0.
+	var c = rig({settle: 0.02, retry: 0.2});
+	c.writeCost = 0;
+	c.good(); c.bad(0.033); c.bad(0.033);
+	eq('backoff: first write after settle', c.writes, 1);
+	var gaps = [];
+	var last = c.t;
+	for (var n = 0; n < 6; n++) {
+		var before = c.writes;
+		while (c.writes === before) { c.bad(0.01); }
+		gaps.push(Math.round((c.t - last) * 100) / 100);
+		last = c.t;
+	}
+	eq('backoff: spacing doubles to the ceiling', gaps, [0.4, 0.8, 1.6, 2, 2, 2]);
+	var waitedOnce = c.core.waitedBeforeWrite;
+	eq('backoff: waitedBeforeWrite set once', Math.round(waitedOnce * 1000), 33);
+	eq('backoff: no "back to" while losing', c.logs.filter(function (s) { return s.indexOf('back to') === 0; }), []);
+
+	// The second attempt waits retry, not settle.
+	var d = rig();
+	d.writeCost = 0;
+	d.good(); d.bad(0.033); d.bad(0.033);
+	d.bad(0.1);
+	eq('retry: 0.1 s after the first write is too soon', d.writes, 1);
+	d.bad(0.31);
+	eq('retry: past backoff, second write', d.writes, 2);
+
+	// A failed write still advances the backoff and is logged plainly.
+	var e = rig();
+	e.writeOk = false;
+	e.good(); e.bad(0.033); e.bad(0.033);
+	eq('failed write: logged', e.logs[1], 'could not re-assert format');
+	eq('failed write: backoff advanced', e.core.backoff, 0.4);
+	e.good(0.1);
+	eq('failed write: short line without the split', e.logs[3], 'back to 1024x576 after 333 ms');
+
+	// forgetDrift clears a drift in progress, including the last seen size.
+	var f = rig();
+	f.good(); f.bad(0.033); f.bad(0.033);
+	f.core.forgetDrift();
+	eq('forget: reset', [f.core.driftSince, f.core.lastAttempt, f.core.writeTook, f.core.backoff, f.core.lastWidth], [null, null, null, 0.2, 0]);
+	var logsBefore = f.logs.length;
+	f.good(60);
+	eq('forget: no stale "back to" after a long off period', f.logs.length, logsBefore);
+
+	// Interval and size parsing.
+	eq('interval ok', ['0', '0.02', '.5', '2.', '1e-2'].map(parseInterval), [0, 0.02, 0.5, 2, 0.01]);
+	eq('interval bad', ['', '-1', 'nan', 'inf', 'Infinity', 'abc', ' 1', '0x10', undefined].map(parseInterval),
+		[null, null, null, null, null, null, null, null, null]);
+	eq('size ok', parseSize('640x360'), [640, 360]);
+	eq('size bad', [parseSize('640'), parseSize('axb'), parseSize(''), parseSize(undefined)], [null, null, null, null]);
+	eq('args defaults', parseArgs([]).cfg, {name: 'C925e', width: 1024, height: 576, settle: 0.02, retry: 0.2, startOff: false, verbose: false});
+	eq('args all', parseArgs(['--name', 'X', '--size', '640x360', '--settle', '0.1', '--retry', '1', '--start-off', '--verbose']).cfg,
+		{name: 'X', width: 640, height: 360, settle: 0.1, retry: 1, startOff: true, verbose: true});
+	eq('args bad size keeps default', parseArgs(['--size', 'big']).cfg.width, 1024);
+	eq('args name without value keeps default', parseArgs(['--name']).cfg.name, 'C925e');
+	eq('args unknown flag', parseArgs(['--bogus']).error, USAGE);
+	eq('args abbreviation rejected', parseArgs(['--sett', '1']).error, USAGE);
+	eq('args bad interval', parseArgs(['--settle', 'nan']).error, 'camhold: --settle needs a non-negative number of seconds');
+	eq('args missing interval', parseArgs(['--retry']).error, 'camhold: --retry needs a non-negative number of seconds');
+
+	// What a finished start amounts to.
+	var ok = {framesSeen: true, sizeOk: true, formatOk: true, preset: {ran: true, exit: 0}};
+	function outcome(change) {
+		var s = {};
+		for (var k in ok) { s[k] = ok[k]; }
+		for (var c in change) { s[c] = change[c]; }
+		return startOutcome(s);
+	}
+	eq('start: all good', outcome({}), null);
+	eq('start: launch path has no preset of its own', outcome({preset: null}), null);
+	eq('start: no frames beats everything', outcome({framesSeen: false, sizeOk: false, formatOk: true}), 'no frames from the camera');
+	eq('start: the wake case, write failed and no frames', outcome({framesSeen: false, sizeOk: false, formatOk: false}), 'no frames from the camera');
+	eq('start: write failed and wrong size', outcome({formatOk: false, sizeOk: false}), 'could not take the format');
+	eq('start: write failed but the size is right', outcome({formatOk: false}), null);
+	eq('start: wrong size after a good write is a drift, not a failure', outcome({sizeOk: false}), null);
+	eq('start: preset missing', outcome({preset: {ran: false, exit: null}}), 'the preset could not be run');
+	eq('start: preset failed', outcome({preset: {ran: true, exit: 5}}), 'the preset failed (exit 5)');
+
+	// The state file and the one-holder check.
+	eq('state pid', ['holding 123 0', 'failed 77 2 the preset failed (exit 1)', 'off 9\n', '', 'off', 'off x', undefined].map(statePid), [123, 77, 9, 0, 0, 0, 0]);
+	eq('holder command', isHolderCommand('/usr/bin/osascript -l JavaScript /Users/x/uvcc/camhold.jxa --size 1024x576', 'camhold.jxa'), true);
+	eq('holder command, no flags', isHolderCommand('/usr/bin/osascript -l JavaScript /Users/x/uvcc/camhold.jxa', 'camhold.jxa'), true);
+	eq('holder command, an editor', isHolderCommand('vim /Users/x/uvcc/camhold.jxa', 'camhold.jxa'), false);
+	eq('holder command, the tests', isHolderCommand('/usr/bin/osascript -l JavaScript /Users/x/uvcc/camhold-test.jxa', 'camhold.jxa'), false);
+	eq('holder command, another script', isHolderCommand('/usr/bin/osascript -l JavaScript /Users/x/uvcc/set-camera-defaults.jxa', 'camhold.jxa'), false);
+	eq('holder command, nothing', isHolderCommand('', 'camhold.jxa'), false);
+
+	if (failures.length > 0) {
+		$.NSFileHandle.fileHandleWithStandardError.writeData($(failures.join('\n') + '\n').dataUsingEncoding($.NSUTF8StringEncoding));
+		$.exit(1);
+	}
+	return count + ' checks passed';
+}

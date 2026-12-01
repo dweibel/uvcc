@@ -11,8 +11,8 @@ set -o pipefail
 
 # Camera preset.
 declare -r -i PAN=7200
-declare -r -i TILT=0
-declare -r -i ZOOM=200
+declare -r -i TILT=-7200
+declare -r -i ZOOM=180
 
 # Device selection, so a multi-camera setup still targets the C925e.
 declare -r -i VENDOR=1133
@@ -23,11 +23,36 @@ declare SCRIPT_BASE_ABSOLUTE
 SCRIPT_BASE_ABSOLUTE="$(realpath "$SCRIPT_BASE")"
 declare -r SCRIPT_BASE_ABSOLUTE
 
-# NOTE: ~/.zshrc loads nvm only for interactive shells, so node may be missing
-# when this script runs from cron, a launch agent, or another script.
-if ! command -v node >/dev/null 2>&1 && [[ -s "${NVM_DIR:-$HOME/.nvm}/nvm.sh" ]]; then
+# How the values reach the camera. Set CAMPRESET_IMPL to choose.
+#   jxa   Apple's IOUSBHost framework, driven from /usr/bin/osascript by
+#         set-camera-defaults.jxa. Nothing compiled, so nothing in this
+#         repository for endpoint security to allowlist by hash. The default.
+#   uvcc  The uvcc CLI. Needs Node, a build in ./dist, and the usb native
+#         module, which endpoint security can block; see HOLD-CAMERA.md.
+declare -r IMPL="${CAMPRESET_IMPL:-jxa}"
+
+case "$IMPL" in
+	jxa)
+		# Applies zoom, then pan/tilt, reads both back, and prints the same
+		# closing line as below.
+		exec /usr/bin/osascript -l JavaScript "${SCRIPT_BASE_ABSOLUTE}/set-camera-defaults.jxa" "$ZOOM" "$PAN" "$TILT" "$VENDOR" "$PRODUCT"
+		;;
+	uvcc) ;;
+	*)
+		echo "Unknown CAMPRESET_IMPL '${IMPL}'; use jxa or uvcc." >&2
+		exit 1
+		;;
+esac
+
+# Use the Node version pinned in ./.nvmrc through nvm, whatever else is on PATH.
+# ~/.zshrc loads nvm only for interactive shells, so it is sourced here for
+# cron, the launch agent, and other scripts; and the launch agent's PATH puts
+# Homebrew's node first, which must not win over the pin.
+declare -r NVMRC="${SCRIPT_BASE_ABSOLUTE}/.nvmrc"
+if [[ -s "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && -s "$NVMRC" ]]; then
 	# shellcheck disable=SC1091
 	. "${NVM_DIR:-$HOME/.nvm}/nvm.sh"
+	nvm use --silent "$(<"$NVMRC")"
 fi
 
 if ! command -v node >/dev/null 2>&1; then

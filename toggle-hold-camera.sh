@@ -31,5 +31,14 @@ else
 	rm -f "$PID_FILE"
 	nohup "${SCRIPT_BASE_ABSOLUTE}/hold-camera.sh" >"$LOG_FILE" 2>&1 &
 	echo $! >"$PID_FILE"
+	# A holder that refuses to start is gone within a few seconds, for instance
+	# because the login agent's holder is already running (camhold.jxa allows
+	# one at a time and exits 6). Say so instead of reporting a hold.
+	sleep 3
+	if ! kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+		rm -f "$PID_FILE"
+		notify "Camera hold did not start: $(tail -n 1 "$LOG_FILE" | tr -d '"')"
+		exit 1
+	fi
 	notify "Holding the camera at ${CAMHOLD_SIZE:-1024x576}."
 fi
