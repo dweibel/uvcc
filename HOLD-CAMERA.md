@@ -2,7 +2,7 @@
 
 `hold-camera.sh` keeps the Logitech C925e streaming at 1024x576 so that the pan and zoom preset in `set-camera-defaults.sh` is honored by Teams. See the comments in both scripts for why this is necessary.
 
-Day to day, nothing is started by hand. A login agent runs `hold-camera.sh` with the hold off, which puts a menu bar item up and leaves the camera alone. Switching the hold on takes the camera at the low format and applies the preset; switching it off releases the camera. The menu bar item, `camhold-ctl.sh`, and a Desktop icon or keyboard shortcut that calls it all do the switching.
+Day to day, nothing is started by hand. A login agent runs `hold-camera.sh` with the hold off, which puts a menu bar item up and leaves the camera alone. Switching the hold on takes the camera at the low format and applies the preset; switching it off releases the camera. The menu bar item, `camhold-ctl.sh`, a Desktop icon, and Control-Option-Command-C all do the switching.
 
 | To                         | Do                                                                                                                                           |
 | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -132,27 +132,34 @@ To stop Terminal leaving a window behind each time, open Terminal Settings, Prof
 
 ## Keyboard shortcut
 
-Use the Shortcuts app. It can run a shell script and bind it to a global key combination.
+**Control-Option-Command-C** switches the hold, through a Quick Action: a system service bound to a global key. It runs `camhold-ctl.sh toggle`, so like the Desktop icon it only sends a command to the agent's holder and never needs camera access. Press it when a call starts and again when it ends. The menu bar icon goes to ◐ and then ● on the way on, and to ◌ on the way off.
 
-1. Open **Shortcuts**, then Shortcuts Settings, Advanced, and turn on **Allow Running Scripts**.
+The Quick Action is `~/Library/Services/Hold Camera.workflow`, outside this repository, and the key binding is in the `pbs` defaults domain. It was set up on 2026-12-01 and can be recreated without a GUI-scripting or permission step:
 
-2. Create a new shortcut with File, New Shortcut. Search the action list for **Run Shell Script** and add it.
+1. In **Automator**, choose File, New, **Quick Action**. Set "Workflow receives" to **no input** in **any application**.
 
-3. In the action, set Shell to `bash`, set Input to `Nothing`, and replace the script body with:
+2. Add **Run Shell Script**, set Shell to `/bin/bash`, and replace the script body with:
 
    ```bash
    ~/Workspace/uvcc/camhold-ctl.sh toggle
    ```
 
-4. Name the shortcut **Hold Camera** by clicking the title at the top.
+3. Save it as **Hold Camera**. Automator puts it in `~/Library/Services`.
 
-5. Open the details panel with the ⓘ button in the toolbar and click **Add Keyboard Shortcut**. Press the combination to use, for example Control-Option-Command-C. Pick one that Teams does not already use.
+4. Bind the key and refresh the services registry:
 
-6. Optionally enable **Pin in Menu Bar** in the same panel, which gives a menu bar entry as a second way to trigger it.
+   ```bash
+   defaults write pbs NSServicesStatus -dict-add '"(null) - Hold Camera - runWorkflowAsService"' \
+     '{ "key_equivalent" = "^~@c"; "enabled_context_menu" = 1; "enabled_services_menu" = 1; }'
+   /System/Library/CoreServices/pbs -flush
+   /System/Library/CoreServices/pbs -update
+   ```
 
-7. Press the shortcut once. The menu bar icon goes to ◐ and then ●. Press it again to release the camera; the icon goes to ◌.
+   In `key_equivalent`, `^` is Control, `~` Option, `@` Command, and `$` Shift. Pick a combination that Teams does not already use.
 
-The shortcut is global, so it works while Teams is in the foreground. Press it when a call starts and again when it ends. Like the Desktop icon, it only sends a command to the agent's holder, so Shortcuts never needs camera access. This path has not yet been run from the Shortcuts app itself; `camhold-ctl.sh toggle` has been run from a terminal and under the agent.
+To run the Quick Action without the key, which is how it was checked: `automator ~/Library/Services/Hold\ Camera.workflow`. On 2026-12-01 two runs took the hold from `holding` to `off` and back. Service keys work in applications that have a Services menu, which is nearly all of them; whether the key fires with Teams in front has not been checked yet.
+
+The Shortcuts app can do the same with a **Run Shell Script** action and **Add Keyboard Shortcut**, after turning on Allow Running Scripts under Shortcuts Settings, Advanced. It was not used here because importing a ready-made shortcut needs it signed, and `shortcuts sign` requires an iCloud sign-in this machine does not have.
 
 ## The menu bar item
 
